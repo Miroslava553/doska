@@ -216,7 +216,7 @@ async function renewTick() {
 }
 
 // ---------- вход ----------
-function sendCode(email, ip) {
+async function sendCode(email, ip) {
   const c = q('SELECT * FROM codes WHERE email = ?').get(email);
   const today = new Date().toISOString().slice(0, 10);
   if (c && c.hash && now() - c.sent < 55e3) return { error: 'Код уже отправлен. Новый можно запросить через минуту.', wait: Math.ceil((60e3 - (now() - c.sent)) / 1000) };
@@ -224,8 +224,19 @@ function sendCode(email, ip) {
   if (n >= 10) return { error: 'Сегодня отправлено слишком много кодов на эту почту. Попробуйте завтра.' };
   if (!limit('code-ip:' + ip, 20, 3600e3)) return { error: 'Слишком много попыток. Попробуйте через час.' };
   const code = String(crypto.randomInt(100000, 1000000));
-  q('INSERT OR REPLACE INTO codes (email, hash, exp, tries, sent, day, n) VALUES (?,?,?,?,?,?,?)').run(email, sha(email + ':' + code), now() + 10 * MIN, 0, now(), today, n + 1);
-  mail.send(email, 'code', { code, site: SITE }).catch((e) => log('mail code', email, e.message));
+  const hash = sha(email + ':' + code);
+  q('INSERT OR REPLACE INTO codes (email, hash, exp, tries, sent, day, n) VALUES (?,?,?,?,?,?,?)').run(email, hash, now() + 10 * MIN, 0, now(), today, n + 1);
+  try {
+    await mail.send(email, 'code', { code, site: SITE });
+  } catch (e) {
+    // Не блокируем повторную попытку и сохраняем старый код, если отправка нового не удалась.
+    if (q('SELECT hash FROM codes WHERE email = ?').get(email)?.hash === hash) {
+      if (c) q('INSERT OR REPLACE INTO codes (email, hash, exp, tries, sent, day, n) VALUES (?,?,?,?,?,?,?)').run(c.email, c.hash, c.exp, c.tries, c.sent, c.day, c.n);
+      else q('DELETE FROM codes WHERE email = ?').run(email);
+    }
+    log('mail code', email, e.message);
+    throw fail(503, 'Не удалось отправить код. Попробуйте ещё раз позже.');
+  }
   return { ok: true };
 }
 function checkCode(email, code) {
@@ -288,7 +299,7 @@ route('GET', /^\/api\/me$/, ({ user }) => (user ? meJson(user) : { anon: true })
 route('POST', /^\/api\/login\/start$/, async ({ req, ip }) => {
   const { email } = await json(req); const e = String(email || '').trim().toLowerCase();
   if (!okEmail(e)) throw fail(400, 'Проверьте адрес почты');
-  const r = sendCode(e, ip); if (r.error) throw Object.assign(fail(429, r.error), { extra: { wait: r.wait } }); return r;
+  const r = await sendCode(e, ip); if (r.error) throw Object.assign(fail(429, r.error), { extra: { wait: r.wait } }); return r;
 }, { anon: true });
 route('POST', /^\/api\/login\/verify$/, async ({ req, res, ip }) => {
   if (!limit('verify-ip:' + ip, 60, 3600e3)) throw fail(429, 'Слишком много попыток. Попробуйте через час.');

@@ -74,7 +74,7 @@ if (SERVER) {
   setInterval(refreshAccount, 10 * 60000);
 }
 // Про действует, пока не кончился оплаченный (или пробный) период; без отмены продлевается сам
-// Про владельца доски: отмечается на самой доске, чтобы ученик мог смотреть повтор урока без своей подписки
+// Про владельца доски: отмечается на самой доске, чтобы остальные могли смотреть повтор без своей подписки
 export const proUntil = () => (isPro() ? (account()?.pro?.until || 0) : 0);
 export function isPro() {
   if (!ACCOUNTS) return true;
@@ -264,13 +264,13 @@ function deleteAccount() {
 }
 
 // ---------- тарифы ----------
-// Пишем просто и по делу: сначала ситуация, знакомая репетитору, потом что меняется с Про.
+// Описание возможностей Про.
 const FEATURES = {
   materials: ['folder', 'Материалы в облаке', `Задачи, чертежи и PDF лежат в облаке по папкам, и на уроке вы сразу перетаскиваете нужное на доску. Вам доступно ${PLAN.proMaterialsGB} ГБ.`],
-  templates: ['copy', 'Шаблоны уроков', 'Вы готовите урок один раз, сохраняете его как шаблон и одним нажатием создаёте из него доску для каждого ученика.'],
-  answer: ['eyeOff', 'Скрытый ответ', 'Вы заранее пишете решение и закрываете его, а открываете, когда ученик решит задачу сам.'],
-  folders: ['boards', 'Папки для досок', 'Доски раскладываются по папкам, например по ученикам или предметам, и нужная доска находится за секунду.'],
-  history: ['history', 'История доски', 'Доска записывает последние 10 часов работы, и запись можно посмотреть как видео. Если ученик стёр решение или вы удалили не тот лист, перемотайте запись на нужную минуту и верните лист на доску.'],
+  templates: ['copy', 'Шаблоны уроков', 'Подготовьте доску один раз, сохраните её как шаблон и одним нажатием создавайте чистую копию для нового занятия.'],
+  answer: ['eyeOff', 'Скрытый ответ', 'Закройте решение шторкой. Пока её не откроют, ответ скрыт для всех участников.'],
+  folders: ['boards', 'Папки для досок', 'Разложите доски по темам или предметам и находите нужную за секунду.'],
+  history: ['history', 'История доски', 'Доска записывает последние 10 часов работы. Перемотайте запись на нужную минуту и верните лист, если запись или лист были удалены.'],
 };
 const FEATURE_ASK = { materials: 'Материалы в облаке', history: 'История доски', templates: 'Шаблоны уроков', answer: 'Скрытый ответ', folders: 'Папки для досок' };
 const per = (period) => (period === 'month' ? 'в месяц' : 'в год');
@@ -299,9 +299,7 @@ const dayTime = (t) => `${day(t)} в ${hm(t)}`;
 const midnight = (t) => { const d = new Date(t); d.setHours(0, 0, 0, 0); return d.getTime(); };
 // сколько календарных дней до конца подарка: 0 — сегодня, 1 — завтра
 const trialDays = (p) => Math.round((midnight(p.until) - midnight(Date.now())) / DAY);
-const endsText = (p) => { const k = trialDays(p); return k <= 0 ? `сегодня в ${hm(p.until)}` : k === 1 ? `завтра в ${hm(p.until)}` : `через ${k} ${daysWord(k)}`; };
 const onTrial = () => { const p = proInfo(); return !!(ACCOUNTS && p && p.trial && isPro()); };
-const trialSoon = () => onTrial() && trialDays(proInfo()) <= 7;
 export function giftAvailable() {
   if (!ACCOUNTS || isPro()) return false;
   const a = account();
@@ -384,44 +382,6 @@ function giftRow(onclick) {
     el('span', { class: 'gift-txt' }, el('b', {}, 'Две недели бесплатно, без привязки карты')), // строка стоит в окне Про, поэтому слово «Про» не повторяем
     el('span', { class: 'gift-more', title: 'Подробнее' }, ic('right')));
 }
-// Карточка подарка на главной, а в последние семь дней подарка вместо неё напоминание
-export function homePromo() {
-  const box = el('div', { class: 'promo-slot' });
-  const paint = () => {
-    if (!box.isConnected && box._painted) { off(); clearInterval(tick); return; }
-    box._painted = true; box.innerHTML = '';
-    // о бесплатных двух неделях на главной говорит только точка на кнопке «Про», а здесь — напоминание в последние дни
-    if (trialSoon()) {
-      const p = proInfo();
-      box.append(el('div', { class: 'trial-card' },
-        el('div', { class: 'trial-h' }, el('span', { class: 'trial-ic' }, ic('history')), `Lodl Про закончится ${endsText(p)}`),
-        el('p', { class: 'trial-t' }, `Доски, папки, материалы и шаблоны останутся у вас. ${AFTER_TEXT}`),
-        el('button', { class: 'am-btn pro trial-go', onclick: () => openPro() }, 'Оформить Про')));
-    }
-    box.hidden = !box.childNodes.length;
-  };
-  const off = onAccount(paint);
-  const tick = setInterval(paint, 60000);
-  paint();
-  return box;
-}
-// Напоминание на доске при каждом открытии, когда до конца подарка семь дней и меньше. Видно только владельцу подарка.
-export function trialNag() {
-  if (!trialSoon()) return null;
-  const p = proInfo();
-  const n = el('div', { class: 'trial-nag', role: 'status' },
-    el('span', { class: 'trial-ic' }, ic('history')),
-    el('span', { class: 'tn-t' }, `Lodl Про закончится ${endsText(p)}`),
-    el('button', { class: 'tn-go', onclick: () => { hide(); openPro(); } }, 'Оформить', el('span', { class: 'tn-long' }, ' Про')),
-    el('button', { class: 'tn-x', title: 'Скрыть', 'aria-label': 'Скрыть', onclick: () => hide() }, '×'));
-  let tm = 0;
-  const hide = () => { clearTimeout(tm); n.classList.add('out'); setTimeout(() => n.remove(), 300); };
-  n.addEventListener('pointerenter', () => clearTimeout(tm));
-  n.addEventListener('pointerleave', () => { tm = setTimeout(hide, 4000); });
-  tm = setTimeout(hide, 9000);
-  return n;
-}
-
 export function openPro({ feature = '' } = {}) {
   if (giftAvailable() && !LS.get('giftSeen', 0)) { LS.set('giftSeen', 1); emit(); } // точку на кнопке «Про» видели, убираем
   let period = LS.get('proPeriod', 'month');
@@ -445,7 +405,7 @@ export function openPro({ feature = '' } = {}) {
     const raising = !pro && Date.now() < raiseAt();
     card.innerHTML = '';
     put(card, xBtn(s.close),
-      el('div', { class: 'pw-top' }, proMark('md'), el('div', {}, el('h2', { class: 'pw-title' }, 'Lodl Про'), el('div', { class: 'pw-for' }, 'Подписка для репетиторов'))),
+      el('div', { class: 'pw-top' }, proMark('md'), el('div', {}, el('h2', { class: 'pw-title' }, 'Lodl Про'), el('div', { class: 'pw-for' }, 'Больше возможностей для занятий'))),
       gift ? giftRow(() => { s.close(); openGift(); }) : null,
       raising ? el('div', { class: 'pw-raise' },
         el('div', { class: 'pw-raise-h' }, `С ${day(raiseAt())} Про будет стоить ${rub(PLAN.raise.month)} в месяц`),

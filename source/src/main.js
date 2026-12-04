@@ -3,11 +3,12 @@ import { IndexeddbPersistence } from 'y-indexeddb';
 import { Hub, ManualConnect } from './sync.js';
 import {
   decodePts, encodePts, strokeOptions, outlinePath, paintInk, localBox, worldBox, geomWorldBox, itemTransform, hitItem, distSeg,
-  drawItem, drawBackground, setAsyncLoad, setShadePeek, fitShade, hwGeom, texImage, FONT, GRID, shapePolys, ERASABLE_SHAPES, rotOf, rotCenter, bakeShape, SCALE_BAKED,
+  drawItem, drawBackground, setAsyncLoad, setShadePeek, fitShade, texImage, FONT, GRID, shapePolys, ERASABLE_SHAPES, rotOf, rotCenter, bakeShape, SCALE_BAKED,
   CUTTABLE, inCuts, scaleCuts, rotPt,
   graphRows, graphPars, graphView, graphPick, graphPois, fmtCoord, GRAPH_COLORS, FILL_ALPHA,
 } from './render.js';
 import { SOLID_KINDS, prepared, reproject, moveVertex, viewOf, solidHandles, solidEdges, regularSolid } from './solid.js';
+import { insertInk } from './live-ink.js';
 import { StrokeBuilder, oneEuro } from './pen.js';
 import { penCursor, eraserCursor, rotateCursor, selectCursor, resizeCursor, moveCursor, vertexCursor } from './cursors.js';
 import { ICONS } from './icons.js';
@@ -17,7 +18,7 @@ import { FIGS, figIcon, figPrims, WAVE_KINDS, figFillable } from './figs.js';
 const fillableItem = (i) => i.type === 'rect' || i.type === 'ellipse' || (i.type === 'poly' && i.closed) || (i.type === 'fig' && figFillable(i));
 const isFilled = (i) => !!i.fill && fillableItem(i);
 import { SERVER, api, syncRecent, pushBoard, dropBoard, putBoardFolder, dropBoardFolder, boardSync } from './cloud.js';
-import { ACCOUNTS, account, isPro, openPro, openLogin, requirePro, proTag, accountControls, onAccount, inCloud, ownedBoards, PLAN, homePromo, trialNag } from './account.js';
+import { ACCOUNTS, account, isPro, openPro, openLogin, requirePro, proTag, accountControls, onAccount, inCloud, ownedBoards, PLAN } from './account.js';
 import { materialsPanel } from './materials.js';
 import { startReplay } from './replay.js';
 import { versionHistory, forgetHistory } from './history.js';
@@ -101,7 +102,7 @@ const TOOLS = [
   { id: 'graph', key: 'G', name: 'График функции' },
   { id: 'note', key: '', name: 'Стикер' }, // стикеры убраны из панели; старые на досках по-прежнему видны и правятся
   { id: 'image', key: 'I', name: 'Картинка или PDF' },
-  { id: 'hw', key: 'K', name: 'Метка «Д/З»' },
+  { id: 'laser', key: 'U', name: 'Указка', hint: 'Наведите на доску. U / Г — включить и вернуть прежний инструмент. Удерживайте клавишу для короткого показа.' },
 ];
 for (const [k, f] of Object.entries(FIGS)) TOOLS.push({ id: 'fig:' + k, name: f.name, fig: k, g: f.g, hidden: true });
 
@@ -113,6 +114,8 @@ const prefs = Object.assign({
   recentColors: ['#1e1e1e', '#1971c2', '#e03131', '#2f9e44'],
 }, LS.get('prefs', {}));
 if (prefs.wheel === 'auto') prefs.wheel = 'scroll';
+prefs.panelScale = clamp(Number(prefs.panelScale) || 100, 75, 175);
+document.documentElement.style.setProperty('--panel-scale', prefs.panelScale / 100);
 for (const k of Object.keys(SIZE_CFG)) {
   if (k === 'shape') continue; // у фигур своя толщина появляется, только если её выбрали; иначе — как у ручки
   if (!(prefs.size[k] > 0)) prefs.size[k] = prefs.sizeIdx && prefs.sizeIdx[k] != null ? OLD_SIZES[k][prefs.sizeIdx[k]] : SIZE_CFG[k].def;
@@ -121,7 +124,7 @@ const sz = (k) => (k === 'shape' ? (prefs.shapeSize > 0 ? prefs.shapeSize : pref
 const savePrefs = () => LS.set('prefs', prefs);
 if (!(prefs.shapeSize > 0)) { prefs.shapeSize = prefs.size.pen; savePrefs(); } // у фигур своя толщина, ручка на неё больше не влияет
 if (!prefs.v9) { prefs.steady = Math.max(prefs.steady ?? 0, 0.85); prefs.v9 = 1; savePrefs(); }
-const me = { id: uid(), get name() { return prefs.name || 'Без имени'; }, get color() { return prefs.color; }, get role() { return prefs.role || ''; } };
+const me = { id: uid(), get name() { return prefs.name || 'Без имени'; }, get color() { return prefs.color; } };
 
 // ============ свои диалоги вместо системных prompt/confirm ============
 function uiDialog({ title, text, input, value = '', placeholder = '', maxlength = 60, ok = 'Готово', cancel = 'Отмена', danger = false, readonlyText = null, icon = null, extra = null }) {
@@ -163,7 +166,7 @@ function whyPop(anchor, title, paras) {
   setTimeout(() => { document.addEventListener('pointerdown', out, true); window.addEventListener('keydown', esc, true); }, 0);
 }
 const WHY_TPL = ['Зачем нужны шаблоны', [
-  'Многие уроки репетитор проводит снова и снова, только с разными учениками. Готовить доску каждый раз заново долго, а открывать старую неудобно, потому что на ней остались записи прошлого ученика.',
+  'Многие занятия повторяются с разными людьми. Готовить доску каждый раз заново долго, а открывать старую неудобно: на ней остались записи с прошлого занятия.',
   'Шаблон решает обе задачи. Вы один раз готовите урок, например теорию и задачи по квадратным уравнениям, и сохраняете его как шаблон. Перед следующим занятием нажимаете на шаблон и получаете новую чистую доску с этим уроком.']];
 // В диалоге объяснение раскрывается прямо под ссылкой, чтобы не закрывать поле ввода
 const whyInline = (label, [title, paras]) => {
@@ -173,7 +176,7 @@ const whyInline = (label, [title, paras]) => {
 };
 const whyBtn = (cls, label, w) => { const b = el('button', { class: cls, type: 'button' }, label); b.addEventListener('click', (e) => { e.stopPropagation(); whyPop(b, ...w); }); return b; };
 // Всплывающие панели и меню всегда целиком на экране, даже если внутри что-то раскрылось или экран узкий
-const ONSCREEN = '.pop, .hwq, .bf-menu, .tpl-menu, .acc-menu, .mat-menu, .why-pop, .floating';
+const ONSCREEN = '.pop, .bf-menu, .tpl-menu, .acc-menu, .mat-menu, .why-pop, .floating';
 const keepRO = new ResizeObserver((ents) => { for (const e of ents) keepOnScreen(e.target); });
 function keepOnScreen(n) {
   if (!n.isConnected) { keepRO.unobserve(n); return; }
@@ -226,45 +229,6 @@ function undoBar(text, onCommit, onUndo, seconds = 6) {
 
 // ============ стартовый экран / комната ============
 function roomFromHash() { const m = location.hash.match(/r=([a-z0-9-]+)/i); return m ? normalizeCode(m[1]) : null; }
-// Статус «репетитор / ученик». Видно на доске и на главном экране.
-// Сменить можно только на главном экране и не чаще раза в сутки (первые 2 минуты после выбора — свободно).
-const ROLE_GRACE = 2 * 60 * 1000;
-const ROLE_COOLDOWN = 24 * 60 * 60 * 1000;
-const ROLE_NAMES = { tutor: 'Репетитор', student: 'Ученик' };
-// roleFirst — когда выбрали впервые; roleAt — когда последний раз меняли (после первых 2 минут).
-const roleNextAt = () => !prefs.role || Date.now() - (prefs.roleFirst || 0) < ROLE_GRACE ? 0 : (prefs.roleAt || 0) + ROLE_COOLDOWN;
-const roleCanChange = () => Date.now() >= roleNextAt();
-function setRole(r) {
-  if (!ROLE_NAMES[r] || r === prefs.role) return false;
-  if (!prefs.role) { prefs.roleFirst = Date.now(); prefs.roleAt = 0; }
-  else if (!roleCanChange()) return false;
-  else if (Date.now() - (prefs.roleFirst || 0) >= ROLE_GRACE) prefs.roleAt = Date.now();
-  prefs.role = r; savePrefs(); return true;
-}
-// Окно выбора статуса. Если статус уже есть — это окно смены (с ограничением раз в сутки).
-function roleDialog(onDone) {
-  const had = !!prefs.role, can = roleCanChange();
-  const close = () => m.remove();
-  const pick = (r) => { if (r === prefs.role) { close(); return; } if (setRole(r)) { close(); onDone?.(r); } };
-  const btn = (id, icon) => el('button', { class: 'role-btn' + (prefs.role === id ? ' on' : ''), disabled: had && !can && prefs.role !== id, onclick: () => pick(id) },
-    el('span', { class: 'ic', html: icon }), ROLE_NAMES[id]);
-  const when = () => { const d = new Date(roleNextAt()), t = d.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
-    return (d.toDateString() === new Date().toDateString() ? 'сегодня' : 'завтра') + ' в ' + t; };
-  const m = el('div', { class: 'modal', onpointerdown: (e) => { if (had && e.target === m) close(); } },
-    el('div', { class: 'panel dialog role-dialog' },
-      el('div', { class: 'dialog-h' }, el('b', {}, had ? 'Ваш статус' : 'Кто вы?')),
-      el('div', { class: 'role-btns' }, btn('tutor', ICONS.graph), btn('student', ICONS.pen)),
-      had && !can ? el('div', { class: 'small muted role-note' }, 'Сменить можно ' + when()) : null,
-      had ? el('div', { class: 'role-foot' }, el('button', { class: 'btn', onclick: close }, 'Закрыть')) : null));
-  document.body.append(m);
-  return m;
-}
-// На главном экране: кнопки выбора, если статуса нет; иначе — статус (нажатие открывает смену)
-function roleBox(onPick) {
-  if (prefs.role) return el('button', { class: 'role-pill click', onclick: () => roleDialog(onPick) }, ROLE_NAMES[prefs.role]);
-  return el('div', { class: 'role-choose' }, el('span', { class: 'muted' }, 'Кто вы?'),
-    ...Object.entries(ROLE_NAMES).map(([id, label]) => el('button', { class: 'chip', onclick: () => { if (setRole(id)) onPick?.(); } }, label)));
-}
 // Предложения и сообщения о проблемах: своё окно вместо внешней формы. Письмо уходит на сервер Lodl и пересылается на почту.
 const FB_KINDS = [['idea', 'Идея'], ['bug', 'Проблема'], ['wish', 'Пожелание']];
 function feedbackDialog(kind = 'idea') {
@@ -310,7 +274,13 @@ function feedbackDialog(kind = 'idea') {
   addEventListener('keydown', onKey, true);
   document.body.append(m); setTimeout(() => ta.focus(), 30);
 }
-const room = roomFromHash();
+let room = roomFromHash();
+const standaloneDemo = document.documentElement.hasAttribute('data-board-demo');
+if (!room && !location.hash && (standaloneDemo || (SERVER && !location.search))) {
+  room = newRoomCode();
+  LS.set('created:' + room, 1);
+  history.replaceState(null, '', location.href + '#r=' + room);
+}
 // Переезд со старого адреса: старая страница передала доски и настройки этого браузера по одноразовой метке
 async function importMoved(token) {
   const data = await fetch('/api/import/' + token).then((r) => (r.ok ? r.json() : null)).catch(() => null);
@@ -363,7 +333,7 @@ function showStart() {
   const listBox = el('div', { class: 'blist' });
   const hiddenRooms = new Set();
   const search = el('input', { class: 'inp', placeholder: 'Поиск по названию…' });
-  // Папки для досок (Про): по ученикам и предметам
+  // Папки для досок (Про): по темам и предметам
   let curFolder = LS.get('bfolderCur', '');
   const bfolders = () => LS.get('bfolders', []);
   const folderOf = () => LS.get('bfolderOf', {});
@@ -467,9 +437,6 @@ function showStart() {
   }
   search.addEventListener('input', renderList);
   codeIn.addEventListener('input', () => { err.textContent = ''; });
-  const roleSlot = el('div', { class: 'role-slot' });
-  const paintRole = () => { roleSlot.innerHTML = ''; roleSlot.append(roleBox(paintRole)); };
-  paintRole();
   // Шаблоны уроков: кнопка рядом с «Создать», видна, когда шаблоны есть
   const tplBtn = el('button', { class: 'btn tpl-btn', hidden: true, title: 'Создать доску из шаблона', html: ICONS.copy });
   const paintTpl = async () => { tplBtn.hidden = !ACCOUNTS || !(await listTemplates()).length; }; // на сайте без оплаты Про скрыт
@@ -506,7 +473,7 @@ function showStart() {
   const paintHint = () => { hint.hidden = !ACCOUNTS || !!account() || LS.get('loginHintOff', 0) || !LS.get('recent', []).length; };
   const card = el('div', { class: 'start-card' },
     // на сайте без верхней панели название Lodl стоит в заголовке карточки
-    el('div', { class: 'start-head' }, el('h1', {}, 'Доска для занятий'), roleSlot),
+    el('div', { class: 'start-head' }, el('h1', {}, 'Доска для занятий')),
     nameIn,
     el('div', { class: 'srow' }, titleIn, el('button', { class: 'btn primary', onclick: () => create() }, 'Создать'), tplBtn),
     el('div', { class: 'srow' }, codeIn, el('button', { class: 'btn', onclick: join }, 'Подключиться')),
@@ -528,7 +495,7 @@ function showStart() {
   // условия, реквизиты и политика: их проверяет платёжный сервис, и они нужны покупателям
   const legal = el('div', { class: 'legal' }, el('a', { href: 'terms.html#prices', target: '_blank', rel: 'noopener' }, 'Lodl Про: 199 ₽ в месяц или 1 990 ₽ в год'), el('span', {}, '·'), el('a', { href: 'terms.html', target: '_blank', rel: 'noopener' }, 'Условия и реквизиты'), el('span', {}, '·'), el('a', { href: 'privacy.html', target: '_blank', rel: 'noopener' }, 'Политика конфиденциальности'));
   const fbk = feedbackCard();
-  document.body.append(el('div', { id: 'start', class: 'with-top' }, top, el('div', { class: 'home-row' }, el('div', { class: 'start-col' }, hint, ACCOUNTS ? homePromo() : null, card, legal), fbk)));
+  document.body.append(el('div', { id: 'start', class: 'with-top' }, top, el('div', { class: 'home-row' }, el('div', { class: 'start-col' }, hint, card, legal), fbk)));
   floatFeedback(fbk, card.parentElement);
 }
 // Карточку предложений можно перетащить куда угодно, кроме главного окна и верхней панели.
@@ -645,10 +612,6 @@ function startBoard(room) {
   const undo = new Y.UndoManager([yItems], { trackedOrigins: new Set([LOCAL]), captureTimeout: 0 });
 
   const hub = new Hub(doc, me);
-  if (!prefs.name) setTimeout(async () => {
-    const n = await uiDialog({ title: 'Ваше имя', text: 'Отображается у собеседника рядом с вашим курсором.', input: true, placeholder: 'Имя', maxlength: 30, cancel: null });
-    if (n) { prefs.name = n.slice(0, 30); savePrefs(); hub.broadcast(hub.helloMsg()); }
-  }, 300);
   const idb = new IndexeddbPersistence('doska-' + room, doc);
   // Страховка от потери последних штрихов: если вкладку закрыли или обновили сразу после письма,
   // запись в IndexedDB может не успеть. Тогда изменения последних секунд сохраняются в localStorage и возвращаются при открытии.
@@ -676,12 +639,14 @@ function startBoard(room) {
 
   // ---------- кэш модели ----------
   const items = new Map();
+  const remoteLive = new Map();
   let pageListCache = null, pageItemsCache = new Map();
   const shadeIds = new Set();
   function refreshItem(id) {
     const m = yItems.get(id);
     if (!m) { items.delete(id); shadeIds.delete(id); return; }
     const it = Object.assign(m.toJSON(), { id }); items.set(id, it);
+    if (it.type === 'stroke') remoteLive.delete(id);
     if (it.type === 'shade' && Array.isArray(it.cover)) shadeIds.add(id); else shadeIds.delete(id);
   }
   // шторка всегда лежит поверх того, что закрывает
@@ -703,7 +668,10 @@ function startBoard(room) {
     pageItemsCache.clear();
     // собеседник закончил действие и сохранил его — его промежуточный вид больше не нужен (иначе на миг двоится)
     let pvDrop = false;
-    if (txn.origin !== LOCAL && remotePv && remotePv.size) for (const v of remotePv.values()) if (v.tmp || v.ov || v.hid.size || v.er) { v.tmp = null; v.ov = null; v.hid = new Set(); v.er = null; pvDrop = true; }
+    const preview = remotePv?.get(txn.origin?.remote?.id);
+    if (preview && (preview.tmp || preview.ov || preview.hid.size || preview.er)) {
+      preview.tmp = null; preview.ov = null; preview.hid.clear(); preview.er = null; pvDrop = true;
+    }
     for (const id of [...S.sel]) if (!items.has(id)) S.sel.delete(id);
     if (S.editingId && !items.has(S.editingId)) closeEditors(false);
     // Только что добавленные объекты поверх всего — дорисовываем их, не перерисовывая весь лист.
@@ -921,7 +889,7 @@ function startBoard(room) {
     else if (pendingAppend.length) {
       const v = S.view; ctx.setTransform(DPR * v.z, 0, 0, DPR * v.z, DPR * v.x, DPR * v.y);
       STATS.append++;
-      for (const id of pendingAppend) { const it = items.get(id); if (it && it.page === S.page) drawItem(ctx, it, null, v.z); }
+      for (const id of pendingAppend) { const it = items.get(id); if (it && it.page === S.page && !hiddenByShade(it)) drawItem(ctx, it, null, v.z); }
       pendingAppend = [];
     }
     if (dirtyOver) { dirtyOver = false; renderOver(); placeSelBar(); placeVbar(); pvMaybeSend(); }
@@ -935,9 +903,8 @@ function startBoard(room) {
     ctx.setTransform(DPR * v.z, 0, 0, DPR * v.z, DPR * v.x, DPR * v.y);
     const [vx0, vy0] = toWorld(0, 0), [vx1, vy1] = toWorld(W, H);
     const rv = remotePv.size ? remoteView() : {};
-    const secret = tutorView() ? null : coveredSet();
     for (let it of pageItems()) {
-      if (S.hidden.has(it.id) || S.editingId === it.id || rv.hidden?.has(it.id) || secret?.has(it.id)) continue;
+      if (S.hidden.has(it.id) || S.editingId === it.id || rv.hidden?.has(it.id) || hiddenByShade(it)) continue;
       if (it.type === 'shade') it = liveShade(it, rv);
       const ov = rv.ovById?.get(it.id) || (S.ov && S.ov.copy ? null : S.ov);
       const b = worldBox(it, ov || S.ov);
@@ -946,7 +913,7 @@ function startBoard(room) {
     }
     if (S.ov && S.ov.copy) { // копия под курсором, оригинал остаётся на месте
       ctx.globalAlpha = 0.75;
-      for (const it of pageItems()) if (S.ov.ids.has(it.id)) drawItem(ctx, it, S.ov, v.z);
+      for (const it of pageItems()) if (S.ov.ids.has(it.id) && !hiddenByShade(it)) drawItem(ctx, it, S.ov, v.z);
       ctx.globalAlpha = 1;
     }
     updateSelBar(); updateBadges();
@@ -954,26 +921,64 @@ function startBoard(room) {
 
   // ---------- эфемерное: курсоры, «живые» штрихи, лазер ----------
   const remoteCursors = new Map(); // peerId -> {x,y,page,name,color,t}
-  const remoteLive = new Map(); // sid -> {...}
   const liveEnded = new Set(); // линии собеседника, которые уже закончены
-  // Подстраховка: живой след без обновлений дольше 10 с (связь оборвалась посреди линии) убираем
-  setInterval(() => { const now = Date.now(); let ch = false; for (const [k, l] of remoteLive) if (now - (l.at || 0) > 10000) { remoteLive.delete(k); ch = true; } if (ch) invalidate(false); }, 2000);
+  setInterval(() => {
+    const now = Date.now();
+    for (const [id, l] of remoteLive) if (now - l.at > 30000) { remoteLive.delete(id); invalidate(false); }
+    for (const [id, c] of remoteCursors) if (now - c.at > 1800) { remoteCursors.delete(id); invalidate(false); }
+  }, 500);
   const peersById = new Map();
-  hub.on('ephemeral', (o) => {
+  hub.on('ephemeral', (o, link) => {
     switch (o.t) {
-      case 'hello': peersById.set(o.id, o); break;
-      case 'bye': remotePv.delete(o.id); remoteCursors.delete(o.id); for (const [k, l] of remoteLive) if (l.peer === o.id) remoteLive.delete(k); if (S.follow === o.id) S.follow = null; break;
-      case 'cur': if (o.hide) remoteCursors.delete(o.id); else remoteCursors.set(o.id, { ...o, at: Date.now() }); break;
-      case 'live': {
-        if (liveEnded.has(o.sid)) break; // опоздавший кусок уже законченной линии — не воскрешаем его
+      case 'hello':
+        peersById.set(o.id, o);
+        if (o.indexedInk) gesture?.syncInk?.(link);
+        break;
+      case 'bye':
+        remotePv.delete(o.id); remoteCursors.delete(o.id);
+        // Keep unfinished ink across a route change until the saved stroke arrives.
+        if (S.follow === o.id) S.follow = null;
+        break;
+      case 'cur':
+        if (o.hide) remoteCursors.delete(o.id);
+        else remoteCursors.set(o.id, { ...o, at: Date.now() });
+        break;
+      case 'inkNeed':
+        if (o.to === me.id && gesture?.sid === o.sid && Number.isSafeInteger(o.from) && o.from >= 0)
+          gesture.syncInk(link, o.rev === gesture.rev ? o.from : 0);
+        break;
+      case 'live':
+      case 'inkSync': {
+        if (liveEnded.has(o.sid) || items.has(o.sid) || !Array.isArray(o.pts) || !o.pts.length || o.pts.length % 3) return;
+        const rev = o.rev || 0;
         let l = remoteLive.get(o.sid);
-        if (!l) { l = { ...o, pts: [] }; remoteLive.set(o.sid, l); }
+        if (!l || rev > l.rev) {
+          l = { ...o, rev, runs: [], next: 0 }; remoteLive.set(o.sid, l);
+        }
+        if (rev !== l.rev) return;
+        const start = o.from ?? l.next;
+        if (!Number.isSafeInteger(start) || start < 0 || !insertInk(l.runs, start, o.pts)) return;
+        const end = start + o.pts.length / 3;
         l.at = Date.now();
-        for (let i = 0; i + 2 < o.pts.length; i += 3) l.pts.push([o.pts[i], o.pts[i + 1], o.pts[i + 2]]);
-        notePeerActivity(o.peer, o.page, o.sid, o.pts);
+        if (Number.isSafeInteger(o.from) && (l.runs[0].start !== 0 || l.runs.length > 1) && !l.repairTimer) {
+          // Give a late copy time to fill the gap before asking the writer.
+          l.repairTimer = setTimeout(() => {
+            l.repairTimer = 0;
+            if (remoteLive.get(o.sid) !== l || (l.runs[0].start === 0 && l.runs.length === 1)) return;
+            link.sendJSON({ t: 'inkNeed', to: o.peer, sid: o.sid, rev, from: l.runs[0].start ? 0 : l.runs[0].points.length });
+          }, 250);
+        }
+        if (end > l.next) {
+          l.next = end;
+          notePeerActivity(o.peer, o.page, o.sid, o.pts);
+        }
         break;
       }
-      case 'liveEnd': remoteLive.delete(o.sid); liveEnded.add(o.sid); if (liveEnded.size > 500) liveEnded.delete(liveEnded.values().next().value); invalidate(false); break;
+      case 'liveEnd':
+        if (!o.committed || items.has(o.sid)) remoteLive.delete(o.sid);
+        liveEnded.add(o.sid);
+        if (liveEnded.size > 500) liveEnded.delete(liveEnded.values().next().value);
+        break;
       case 'view': {
         const p = peersById.get(o.id); if (p) p.view = o;
         if (S.follow === o.id) goToPeer(o);
@@ -1120,21 +1125,80 @@ function startBoard(room) {
     if (viewSendT) return;
     viewSendT = setTimeout(() => { viewSendT = 0; hub.broadcast(viewMsg()); }, 120);
   }
-  let curSendAt = 0;
-  function sendCursor() {} // курсор собеседнику не показываем и не отправляем
+  let cursorTimer = 0, pendingCursor = null;
+  function sendCursor(x, y, laser = false) {
+    pendingCursor = { t: 'cur', id: me.id, page: S.page, x, y, color: me.color, laser };
+    if (!cursorTimer) cursorTimer = setTimeout(() => {
+      cursorTimer = 0;
+      if (pendingCursor) hub.broadcast(pendingCursor);
+      pendingCursor = null;
+    }, 40);
+  }
 
-  // живой штрих — накапливаем точки и отправляем раз в кадр
-  let liveOut = null, liveFlushT = 0;
-  // Конец линии: сначала отправить последние точки, потом «конец» — иначе хвост приходит позже конца и залипает у собеседника
-  function liveEnd(g) {
-    if (liveFlushT) { cancelAnimationFrame(liveFlushT); liveFlushT = 0; }
-    if (liveOut) { if (liveOut.sid === g.sid) hub.broadcast(liveOut); liveOut = null; }
-    hub.broadcast({ t: 'liveEnd', sid: g.sid });
+  function paintLaser(ctx, x, y) {
+    ctx.save();
+    ctx.fillStyle = 'rgba(255,60,78,.15)';
+    ctx.beginPath(); ctx.arc(x, y, 13, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(x, y, 5, 0, Math.PI * 2);
+    ctx.fillStyle = '#e52948'; ctx.fill();
+    ctx.strokeStyle = '#fff'; ctx.lineWidth = 1.5; ctx.stroke();
+    ctx.restore();
+  }
+  let laserPoint = null, laserHeartbeat = 0, touchLaserTimeout = 0, laserReturnTool = 'pen';
+  function sendLaser() {
+    if (laserPoint) sendCursor(...toWorld(...laserPoint), true);
+  }
+  function showLaser(sx, sy) {
+    clearTimeout(touchLaserTimeout);
+    laserPoint = [sx, sy];
+    sendLaser();
+    if (!laserHeartbeat) laserHeartbeat = setInterval(sendLaser, 650);
+    invalidate(false);
+  }
+  function hideLaser() {
+    if (!laserPoint) return;
+    clearTimeout(touchLaserTimeout); clearInterval(laserHeartbeat); laserHeartbeat = 0;
+    laserPoint = null; pendingCursor = null;
+    hub.broadcast({ t: 'cur', id: me.id, hide: true });
+    invalidate(false);
+  }
+
+  // Transmit new key points independently of the canvas refresh rate. A full
+  // checkpoint is only needed when a route joins or the shape is replaced.
+  let liveOut = null, liveTimer = 0;
+  function flushInk() {
+    clearTimeout(liveTimer); liveTimer = 0;
+    if (liveOut) hub.broadcast(liveOut);
+    liveOut = null;
+  }
+  function inkPacket(g, from, type) {
+    return { t: type, sid: g.sid, rev: g.rev, from, peer: me.id, page: g.page,
+      color: g.color, size: g.size, kind: g.kind, thin: 0, v: 2, pts: [] };
+  }
+  function packPoints(out, pts, start, end) {
+    for (let i = start; i < end; i++) {
+      const [x,y,p] = pts[i];
+      out.push(Math.round(x * 10) / 10, Math.round(y * 10) / 10, Math.round(p * 100) / 100);
+    }
   }
   function liveSend(g, pts) {
-    if (!liveOut) liveOut = { t: 'live', sid: g.sid, peer: me.id, page: S.page, color: g.color, size: g.size, kind: g.kind, thin: g.thin, pts: [] };
-    for (const p of pts) liveOut.pts.push(+p[0].toFixed(1), +p[1].toFixed(1), +p[2].toFixed(2));
-    if (!liveFlushT) liveFlushT = requestAnimationFrame(() => { liveFlushT = 0; if (liveOut) { hub.broadcast(liveOut); liveOut = null; } });
+    for (let i = 0; i < pts.length;) {
+      if (!liveOut) liveOut = inkPacket(g, g.sent, g.rev ? 'inkSync' : 'live');
+      const count = Math.min(128 - liveOut.pts.length / 3, pts.length - i);
+      packPoints(liveOut.pts, pts, i, i + count);
+      g.sent += count; i += count;
+      if (liveOut.pts.length >= 384) flushInk();
+    }
+    if (liveOut && !liveTimer) liveTimer = setTimeout(flushInk, 24);
+  }
+  function replaceInk(g, pts) {
+    liveOut = null; // keep the existing send deadline during continuous Shift movement
+    g.rev++; g.sent = 0;
+    liveSend(g, pts);
+  }
+  function liveEnd(g, committed = false) {
+    flushInk();
+    hub.broadcast({ t: 'liveEnd', sid: g.sid, indexed: true, committed });
   }
 
   function renderOver() {
@@ -1145,9 +1209,9 @@ function startBoard(room) {
     octx.setTransform(DPR * v.z, 0, 0, DPR * v.z, DPR * v.x, DPR * v.y);
     // чужие живые штрихи
     for (const l of remoteLive.values()) {
-      if (l.page !== S.page || !l.pts.length) continue;
+      if (l.page !== S.page) continue;
       octx.fillStyle = l.color; octx.globalAlpha = l.kind === 'hl' ? 0.38 : 1;
-      paintInk(octx, l, l.pts, true);
+      for (const run of l.runs) paintInk(octx, l, run.points, true);
     }
     octx.globalAlpha = 1;
     const g = gesture;
@@ -1229,13 +1293,22 @@ function startBoard(room) {
       }
     }
     if (g && g.drawScreen) g.drawScreen(octx);
-    // чужие курсоры — только если включено в меню (по умолчанию скрыты)
+    if (laserPoint) paintLaser(octx, ...laserPoint);
+    for (const c of remoteCursors.values()) {
+      if (c.page !== S.page) continue;
+      const [x, y] = toScreen(c.x, c.y);
+      if (c.laser) { paintLaser(octx, x, y); continue; }
+      octx.save(); octx.beginPath(); octx.arc(x, y, 4, 0, 2 * Math.PI);
+      octx.fillStyle = c.color || '#4263eb'; octx.fill(); octx.strokeStyle = '#fff';
+      octx.lineWidth = 1.5; octx.stroke(); octx.restore();
+    }
     ovVis.setTransform(1, 0, 0, 1, 0, 0); ovVis.globalCompositeOperation = 'copy'; ovVis.drawImage(ovBuf, 0, 0); ovVis.globalCompositeOperation = 'source-over';
   }
 
   // ---------- страницы ----------
   function setPage(id, silent) {
     if (!id || !yPages.has(id) || yPages.get(id).get('deletedAt')) return;
+    hideLaser();
     closeEditors(true);
     if (S.page && S.pageShown) viewByPage[S.page] = { ...S.view }; // лист ещё не показывали (ждали листов собеседника) — его вид не запоминаем
     S.page = id; S.pageShown = true; S.sel.clear();
@@ -1329,12 +1402,11 @@ function startBoard(room) {
   const badges = el('div', { class: 'badges' });
   app.insertBefore(badges, topLeft);
   const badgeEls = new Map();
-  // ученик (статус «Ученик») не видит, что под закрытой шторкой; репетитор видит бледно
-  const tutorView = () => prefs.role !== 'student';
-  setShadePeek(tutorView());
+  // Закрытая шторка скрывает ответ для всех участников.
+  setShadePeek(false);
   function hiddenByShade(it) {
-    if (it.type === 'hw') return (it.op ?? 1) === 0 || (!tutorView() && !!it.lockEdit);
-    if (tutorView() || it.type === 'shade') return false;
+    if (it.type === 'hw') return true; // старые метки сохраняются в данных, но больше не показываются
+    if (it.type === 'shade') return false;
     const sh = shadesOf(it.page);
     if (sh.cov.has(it.id)) return true;
     // шторки, поставленные до этой версии, закрывают то, что лежит под ними
@@ -1342,7 +1414,7 @@ function startBoard(room) {
     const b = worldBox(it);
     return old.some((x) => { const q = worldBox(x); return b[0] >= q[0] - 1 && b[1] >= q[1] - 1 && b[2] <= q[2] + 1 && b[3] <= q[3] + 1; });
   }
-  // закрытые шторки листа считаем один раз, пока лист не изменился: иначе у ученика на большой доске
+  // Закрытые шторки листа считаем один раз, пока лист не изменился: иначе на большой доске
   // каждое движение ластика или мыши перебирало все объекты для каждого объекта и доска зависала
   const shadeInfo = new WeakMap();
   function shadesOf(page) {
@@ -1354,8 +1426,6 @@ function startBoard(room) {
     }
     return r;
   }
-  // что ученик не должен видеть на листе: всё под закрытыми шторками
-  function coveredSet(page = S.page) { return shadesOf(page).cov; }
   // шторка на время перетаскивания едет вместе с ответом
   function liveShade(it, rv = {}) {
     if (!Array.isArray(it.cover)) return it;
@@ -1366,8 +1436,9 @@ function startBoard(room) {
     const want = new Set();
     const [vx0, vy0] = toWorld(0, 0), [vx1, vy1] = toWorld(W, H);
     for (const it of pageItems()) {
+      if (hiddenByShade(it)) continue;
       const isShade = it.type === 'shade';
-      if (isShade ? !tutorView() : (S.tool !== 'select' || !it.locked)) continue;
+      if (!isShade && (S.tool !== 'select' || !it.locked)) continue;
       if (isShade && it._empty) continue;
       const b = worldBox(isShade ? liveShade(it, remotePv.size ? remoteView() : {}) : it);
       if (b[2] < vx0 || b[0] > vx1 || b[3] < vy0 || b[1] > vy1) continue;
@@ -1406,7 +1477,7 @@ function startBoard(room) {
       const pad = 10 / S.view.z, id = uid();
       act(() => addItem({ id, type: 'shade', page: S.page, z: zTop(S.page), x: bb[0] - pad, y: bb[1] - pad, s: 1, w: bb[2] - bb[0] + 2 * pad, h: bb[3] - bb[1] + 2 * pad, pad, cover, open: false, locked: true }));
       S.sel = new Set(); invalidate();
-      toast('Ответ скрыт от ученика', 2500);
+      toast('Ответ скрыт', 2500);
     });
   }
 
@@ -1578,13 +1649,25 @@ function startBoard(room) {
   cvOver.addEventListener('pointermove', onMove, { passive: false });
   cvOver.addEventListener('pointerup', onUp, { passive: false });
   cvOver.addEventListener('pointercancel', onUp, { passive: false }); // Windows иногда отменяет перо у края экрана — сохраняем штрих, а не теряем
-  cvOver.addEventListener('lostpointercapture', (e) => { if (gesture && gesture.pid === e.pointerId) onUp(e); });
+  cvOver.addEventListener('lostpointercapture', (e) => {
+    if (gesture?.pid !== e.pointerId) return;
+    if (!e.buttons) onUp(e);
+    else gesture.captureLost = true;
+  });
+  // Capture can be revoked while the pen is still down. Follow the pointer
+  // outside the canvas until the real release, or finish it if the window blurs.
+  for (const type of ['pointermove', 'pointerup', 'pointercancel']) window.addEventListener(type, (e) => {
+    if (!gesture?.captureLost || gesture.pid !== e.pointerId || e.target === cvOver) return;
+    if (type === 'pointermove' && e.buttons) onMove(e); else onUp(e);
+  }, true);
+  window.addEventListener('blur', () => { hideLaser(); hover = null; if (gesture?.captureLost) finishGesture(); });
+  document.addEventListener('visibilitychange', () => { if (document.hidden) { hideLaser(); hover = null; } });
   const dropHover = () => { if (S.hoverShape && !gesture) { S.hoverShape = null; S.hoverShapeKey = ''; invalidate(false); } if (hover && !gesture) { hover = null; lastPtr = null; invalidate(false); } };
   window.addEventListener('pointermove', (e) => { if (e.target !== cvOver) dropHover(); }, true);
   window.addEventListener('pointerdown', (e) => { if (e.target !== cvOver) dropHover(); }, true);
   document.addEventListener('pointerout', (e) => { if (!e.relatedTarget) dropHover(); });
   document.addEventListener('mouseleave', dropHover);
-  cvOver.addEventListener('pointerleave', (e) => { if (e.pointerType === 'pen') lastPenHover = null; if (!gesture) { lastPtr = null; hover = null; hub.broadcast({ t: 'cur', id: me.id, hide: true }); invalidate(false); } });
+  cvOver.addEventListener('pointerleave', (e) => { if (e.pointerType === 'pen') lastPenHover = null; if (!gesture) { lastPtr = null; hover = null; if (laserPoint && e.pointerType === 'touch') return; if (laserPoint) hideLaser(); else { pendingCursor = null; hub.broadcast({ t: 'cur', id: me.id, hide: true }); } invalidate(false); } });
   cvOver.addEventListener('contextmenu', (e) => e.preventDefault());
   // средняя кнопка (колесо) — двигать доску, как в других досках; браузерную «автопрокрутку» не включаем
   for (const t of ['mousedown', 'auxclick']) cvOver.addEventListener(t, (e) => { if (e.button === 1) e.preventDefault(); });
@@ -1592,7 +1675,7 @@ function startBoard(room) {
 
   function onDown(e) {
     e.preventDefault();
-    { const nav = !S.space && activeNav(); if (nav && nav.down(e)) { navGrab = nav; return; } } // внутри графика: тянем и масштабируем сам график
+    { const nav = e.button === 0 && !S.space && S.tool !== 'laser' && activeNav(); if (nav && nav.down(e)) { navGrab = nav; return; } } // внутри графика: тянем и масштабируем сам график
     if (radialEl) { closeRadial(); if (e.button !== 2) return; }
     if (document.activeElement && document.activeElement !== document.body) document.activeElement.blur();
     closePopovers();
@@ -1611,13 +1694,13 @@ function startBoard(room) {
       const penMode = Date.now() - penSeenAt < 5 * 60 * 1000;
       if (touches.size >= 2) {
         if (gesture && gesture.touch) { gesture.cancel?.(); gesture = null; }
-        startPinch(); return;
+        hideLaser(); startPinch(); return;
       }
       if (penMode || S.tool === 'hand') { gesture = panGesture(e); gesture.touch = true; return; }
     } else if (gesture) {
       // Предыдущее касание не прислало «отпустили» (так бывает у планшетов с пером), а человек уже нажал снова:
       // тем же указателем или кнопкой прокрутки (правая, колесо). Заканчиваем прошлый штрих и сразу выполняем новое нажатие.
-      const lostUp = gesture.pid === e.pointerId || e.button === 1 || e.button === 2 || (kind === 'pen' && (e.buttons & 2)) || (gesture.kind && gesture.kind !== kind);
+      const lostUp = gesture.pid === e.pointerId || e.button === 1 || e.button === 2 || (kind === 'pen' && (e.buttons & 2)) || (gesture.pointerKind && gesture.pointerKind !== kind);
       if (!lostUp || gesture.touch) return; // уже рисуем другим указателем
       finishGesture();
     }
@@ -1628,7 +1711,7 @@ function startBoard(room) {
     let g;
     const barrel = (kind === 'pen' && (e.button === 2 || (e.buttons & 2)));
     const eraserEnd = e.button === 5 || (e.buttons & 32);
-    if (e.button === 1 || S.space || S.tool === 'hand' || barrel || (kind === 'mouse' && e.button === 2)) g = panGesture(e);
+    if (e.button === 1 || S.space || S.tool === 'hand' || barrel || (kind === 'mouse' && e.button === 2)) { hideLaser(); g = panGesture(e); }
     else if (eraserEnd) g = eraserGesture(pt);
     else if (e.button === 0 || kind !== 'mouse') {
       const h = kind === 'pen' ? lastPenHover : null; lastPenHover = null;
@@ -1638,11 +1721,11 @@ function startBoard(room) {
         g = inkGesture([hx, hy, pt[2], h.x, h.y], e);
         g.move(pt, e);
         STATS.lateStart = (STATS.lateStart || 0) + 1;
-      } else { if (!['select', 'hand', 'hw'].includes(S.tool)) collapseHw(); g = toolGesture(pt, e); }
+      } else { g = toolGesture(pt, e); }
     }
     if (!g) return;
     if (spring && !g.pan) spring.used = true;
-    g.pid = e.pointerId; g.touch = kind === 'touch'; g.kind = kind;
+    g.pid = e.pointerId; g.touch = kind === 'touch'; g.pointerKind = kind;
     gesture = g;
     invalidate(false);
   }
@@ -1681,9 +1764,15 @@ function startBoard(room) {
   // (перо уже пишет, а браузер узнаёт об этом позже и в другом месте) — тогда начинаем линию отсюда.
   let lastPenHover = null;
   function onMove(e) {
+    if (gesture?.captureLost && gesture.pid === e.pointerId) {
+      if (!e.buttons) { onUp(e); return; }
+      if (e.target === cvOver) {
+        try { cvOver.setPointerCapture(e.pointerId); gesture.captureLost = !cvOver.hasPointerCapture(e.pointerId); } catch {}
+      }
+    }
     if (penRec) recEv('move', e);
     if (navGrab && navGrab.move(e)) return;
-    { const nav = activeNav(); if (nav) nav.hover(e); }
+    { const nav = S.tool !== 'laser' && activeNav(); if (nav) nav.hover(e); }
     if (e.pointerType === 'pen') penSeenAt = Date.now();
     if (e.pointerType === 'pen' && !e.buttons) lastPenHover = { x: e.clientX, y: e.clientY, t: e.timeStamp };
     if (e.pointerType !== 'touch') {
@@ -1728,16 +1817,21 @@ function startBoard(room) {
       if (poly) invalidate(false);
       if (S.tool === 'select') hoverCursor(e.clientX, e.clientY);
     }
-    if (kind !== 'touch' || !pinch) { const [wx, wy] = toWorld(e.clientX, e.clientY); sendCursor(wx, wy); }
+    if (S.tool === 'laser' && !gesture && !S.space && !pinch) showLaser(e.clientX, e.clientY);
+    else if (kind !== 'touch' || !pinch) { const [wx, wy] = toWorld(e.clientX, e.clientY); sendCursor(wx, wy); }
   }
   function onUp(e) {
+    if (laserPoint && e.pointerType === 'touch') {
+      if (e.type === 'pointercancel') hideLaser();
+      else touchLaserTimeout = setTimeout(hideLaser, 1800);
+    }
     if (navGrab && navGrab.up(e)) { if (!navGrab.busy()) navGrab = null; return; }
     if (e.pointerType === 'touch') { touches.delete(e.pointerId); if (pinch && touches.size < 2) { pinch = null; viewChanged(); } }
     if (chordPan) { chordPan.end(); chordPan = null; }
     if (gesture && gesture.pid === e.pointerId) finishGesture(e);
   }
   function finishGesture(e = null) {
-    const g = gesture; gesture = null; drawEndAt = performance.now(); drawEndKind = g.kind;
+    const g = gesture; gesture = null; drawEndAt = performance.now(); drawEndKind = g.pointerKind;
     try { cvOver.releasePointerCapture(g.pid); } catch {}
     if (e && g.finalPoint && e.type === 'pointerup' && Number.isFinite(e.clientX)) { const q = toWorld(e.clientX, e.clientY); g.finalPoint([q[0], q[1], 0.5]); }
     g.end(e || {});
@@ -1765,7 +1859,7 @@ function startBoard(room) {
     // Прокрутку во время письма и сразу после него не принимаем (масштаб с Ctrl работает всегда).
     // Это касается только пера и пальца: у мыши «взмахов» не бывает. Перенесли рисунок мышью — колесо крутит доску сразу,
     // а если кнопка ещё зажата, доска едет, и выделенное едет вместе с курсором.
-    const mouseG = gesture && gesture.kind === 'mouse' && !gesture.pan && !INK_TOOLS.has(S.tool);
+    const mouseG = gesture && gesture.pointerKind === 'mouse' && !gesture.pan && !INK_TOOLS.has(S.tool);
     if (!e.ctrlKey && !e.metaKey && ((gesture && !mouseG) || (drawEndKind !== 'mouse' && performance.now() - drawEndAt < 700))) return;
     // Колесо: вверх/вниз. Shift+колесо: влево/вправо. Ctrl+колесо или щипок на тачпаде: масштаб.
     // Тачпад двумя пальцами: свободно в любую сторону (берём обе оси сразу).
@@ -1868,13 +1962,14 @@ function startBoard(room) {
         cvOver.style.cursor = ''; updateCursor();
         if (!rightClick || moved) return;
         const [wx, wy] = toWorld(sx, sy); const hit = topHit(wx, wy, 7, true);
-        if (hit) canvasMenu(sx, sy); else radialMenu(sx, sy);
+        if (hit || e.pointerType !== 'pen') canvasMenu(sx, sy); else radialMenu(sx, sy);
       },
     };
   }
 
   function toolGesture(pt, e) {
     switch (S.tool) {
+      case 'laser': showLaser(e.clientX, e.clientY); return null;
       case 'pen': case 'hl': case 'dpen': return inkGesture(pt, e);
       case 'eraser': return eraserGesture(pt);
       case 'select': return selectGesture(pt, e);
@@ -1888,15 +1983,6 @@ function startBoard(room) {
       }
       case 'tex': { const hit = topHit(pt[0], pt[1]); openTexEditor(hit && hit.type === 'tex' ? hit : null, pt[0], pt[1]); return null; }
       case 'graph': { const hit = topHit(pt[0], pt[1]); openGraphEditor(hit && hit.type === 'graph' ? hit : null, pt[0], pt[1]); return null; }
-      case 'hw': {
-        // пометка «Д/З»: ставим и возвращаемся к прежнему инструменту
-        const n = Math.max(0, ...[...items.values()].filter((i) => i.type === 'hw').map((i) => i.n || 0)) + 1;
-        const szw = 48 / Math.max(0.5, Math.min(2, S.view.z)); // на экране значок всегда примерно одного размера
-        act(() => addItem({ id: uid(), type: 'hw', page: S.page, z: zTop(S.page), x: pt[0] - szw * 0.36, y: pt[1] - szw, s: 1, sz: Math.round(szw), op: 1, name: 'Д/З ' + n, n }));
-        setTool(hwPrev && hwPrev !== 'hw' ? hwPrev : 'pen', { noToggle: true });
-        if (!LS.get('hwTipSeen', 0)) { LS.set('hwTipSeen', 1); toast('Метка добавлена в список «Домашнее задание»', 3000); }
-        return null;
-      }
       case 'note': {
         const hit = topHit(pt[0], pt[1]);
         if (hit && hit.type === 'note') { openTextEditor(hit); return null; }
@@ -1928,12 +2014,20 @@ function startBoard(room) {
       steady: prefs.steady, zoom: () => S.view.z, continueKeys: rejoin ? L.keys : null,
     });
     // толщина линии всегда одна и та же, нажим пера её не меняет (как маркер на доске)
-    const g = { sid: uid(), kind, v: 2, color, size, thin: 0, prevId: rejoin ? L.id : null, cheapEnd: true };
+    const g = { sid: uid(), page: S.page, sent: 0, rev: 0, kind, v: 2, color, size, thin: 0, prevId: rejoin ? L.id : null, cheapEnd: true };
     if (g.prevId) { S.hidden.add(g.prevId); STATS.rejoin = (STATS.rejoin || 0) + 1; }
+    g.syncInk = (link, from = 0) => {
+      const points = sb.straightLine ? sb.straightKeys : sb.keys;
+      for (let i = from; i < points.length; i += 128) {
+        const packet = inkPacket(g, i, 'inkSync');
+        packPoints(packet.pts, points, i, Math.min(i + 128, points.length));
+        link.sendJSON(packet);
+      }
+    };
     liveSend(g, sb.keys);
     g.move = (p, ev) => {
-      if (ev && ev.shiftKey) { stopHold(); sb.straight(p[0], p[1]); return; }
-      if (sb.straightLine) sb.unstraight();
+      if (ev && ev.shiftKey) { stopHold(); sb.straight(p[0], p[1]); replaceInk(g, sb.straightKeys); return; }
+      if (sb.straightLine) { sb.unstraight(); replaceInk(g, sb.keys); }
       const f = sb.add(p[0], p[1], p[2], (ev && ev.timeStamp) || performance.now());
       if (!sb.isDot) stopHold();
       if (f) liveSend(g, [f]);
@@ -1957,16 +2051,16 @@ function startBoard(room) {
       const q = S.view.z >= 2 ? 100 : 10; // при сильном увеличении храним точнее — маленькие буквы и кружки без «граней»
       x0 = Math.floor(x0 * q) / q; y0 = Math.floor(y0 * q) / q; // начало на сетке хранения — точки не сдвигаются при сохранении
       const local = pts.map((q) => [q[0] - x0, q[1] - y0, q[2]]);
-      const id = uid(); const prev = g.prevId ? items.get(g.prevId) : null;
+      const id = g.sid; const prev = g.prevId ? items.get(g.prevId) : null;
       act(() => {
         if (prev) yItems.delete(prev.id);
-        addItem({ id, type: 'stroke', page: S.page, z: prev ? prev.z : zTop(S.page), x: x0, y: y0, s: 1, color: g.color, size: g.size, kind, v: 2, thin: g.thin, ...(q === 100 ? { q } : {}), pts: encodePts(local, q) });
+        addItem({ id, type: 'stroke', page: g.page, z: prev ? prev.z : zTop(g.page), x: x0, y: y0, s: 1, color: g.color, size: g.size, kind, v: 2, thin: g.thin, ...(q === 100 ? { q } : {}), pts: encodePts(local, q) });
       });
       if (g.prevId) S.hidden.delete(g.prevId);
       // непрозрачная линия ещё пару кадров остаётся на верхнем слое, иначе на миг пропадает (полупрозрачный маркер дал бы двойной цвет)
       if (kind !== 'hl') { endGhost = { draw: g.drawOver, t: performance.now() }; setTimeout(() => invalidate(false), 130); }
       lastInk = { id, t: performance.now(), kind, color: g.color, size: g.size, keys: sb.keys, end: sb.isDot ? [sb.start[0], sb.start[1]] : [sb.raw[0], sb.raw[1]] };
-      liveEnd(g);
+      liveEnd(g, true);
     };
     g.cancel = () => { stopHold(); if (g.prevId) S.hidden.delete(g.prevId); liveEnd(g); };
     return g;
@@ -3139,7 +3233,7 @@ function startBoard(room) {
   }
   const activeNav = () => (editorOpen && editorOpen.nav) || selGraphNav();
 
-  // Окно графика. Всё, что меняется, сразу видно на доске (и у учеников); всё окно — один шаг «Отменить».
+  // Окно графика. Всё, что меняется, сразу видно всем на доске; всё окно — один шаг «Отменить».
   // Пока окно открыто, над графиком колесо и щипок меняют масштаб, перетаскивание сдвигает, наведение показывает точки.
   function openGraphEditor(it0, wx, wy) {
     closeEditors(true);
@@ -3304,7 +3398,7 @@ function startBoard(room) {
     }
     const stopAnim = () => { anim.clear(); if (animRaf) cancelAnimationFrame(animRaf); animRaf = 0; Object.values(parEls).forEach((e) => (e.play.innerHTML = ICONS.play)); };
 
-    // ---------- настройки: только то, что меняет вид графика для ученика ----------
+    // ---------- настройки: только то, что меняет вид графика для всех ----------
     const chk = (label, get, set) => { const c = el('input', { type: 'checkbox' }); c.checked = get(); c.addEventListener('change', () => { set(c.checked); syncView(); }); return { c, row: el('label', { class: 'gchk' }, c, label) }; };
     const fLeg = chk('Подписи формул', () => !cur().nolegend, (v) => write({ nolegend: !v }));
     const fPoi = chk('Нули и вершины с координатами', () => !!cur().pois, (v) => write({ pois: v }));
@@ -3692,7 +3786,7 @@ function startBoard(room) {
     const dashable = (i) => ['line', 'arrow', 'rect', 'ellipse', 'poly'].includes(i.type);
     if (its.some(dashable)) add('dash', its.filter(dashable).every((i) => i.dash) ? 'Сплошная линия' : 'Пунктир', 'Сплошная / пунктир', () => act(() => { const v = !its.filter(dashable).every((i) => i.dash); for (const i of its) if (dashable(i)) setFields(i.id, { dash: v }); }));
     if (its.some((i) => mirrorFields(i))) add('mirror', 'Отразить', 'Зеркально слева направо', mirrorSel);
-    if (ACCOUNTS && tutorView() && !its.some((i) => i.type === 'shade')) add('eyeOff', 'Скрыть ответ', 'Закрыть выделенное шторкой', hideAnswer);
+    if (ACCOUNTS && !its.some((i) => i.type === 'shade')) add('eyeOff', 'Скрыть ответ', 'Закрыть выделенное шторкой', hideAnswer);
     add('lock', its.every((i) => i.locked) ? 'Открепить' : 'Закрепить', 'Закреплённое нельзя случайно сдвинуть, выделить рамкой или стереть — Shift+L', toggleLock);
     return A;
   }
@@ -3758,7 +3852,6 @@ function startBoard(room) {
     if ((selBar.dataset.key === key || selBar._dragging) && !selBar.hidden) { selBar._sync?.(); placeSelBar(); return; } // ничего не поменялось — не трогаем (не мигает)
     selBar.dataset.key = key; selBar.innerHTML = '';
     selBar._sync = null;
-    if (its.length === 1 && its[0].type === 'hw') { hwPanel(its[0]); selBar.hidden = false; placeSelBar(); return; }
     const sk = selSizeKind(its);
     if (sk) {
       const cfg = SIZE_CFG[sk.k];
@@ -3777,17 +3870,6 @@ function startBoard(room) {
     });
     selBar.hidden = false;
     placeSelBar();
-  }
-  // Панель метки «Д/З» над выделенной меткой: название с кнопкой сохранения, размер, прозрачность, замок, удаление
-  function hwPanel(m0) {
-    const id = m0.id;
-    const name = el('input', { class: 'hwp-name', value: m0.name ?? ('Д/З ' + (m0.n || '')), maxlength: 40, placeholder: 'Название' });
-    const ok = el('button', { class: 'ibtn sq hwp-ok', title: 'Сохранить название (Enter)', html: ICONS.check });
-    const save = () => { renameHw(id, name.value); name.blur(); ok.classList.remove('dirty'); };
-    ok.addEventListener('click', (e) => { e.stopPropagation(); save(); });
-    name.addEventListener('input', () => ok.classList.add('dirty'));
-    name.addEventListener('keydown', (e) => { e.stopPropagation(); if (e.key === 'Enter') save(); if (e.key === 'Escape') { name.value = items.get(id)?.name ?? name.value; ok.classList.remove('dirty'); name.blur(); } });
-    selBar.append(el('span', { class: 'hwp-pin', html: ICONS.hw }), name, ok, el('div', { class: 'isep' }), ...hwSliders(id, 'hwp-sl'), el('div', { class: 'isep' }), hwActions(m0, () => { selBar.dataset.key = ''; updateSelBar(); }));
   }
   // Панель — над выделенным, по центру; нет места сверху — под ним. Пока двигаешь или тянешь — спрятана.
   function placeSelBar() {
@@ -3866,23 +3948,27 @@ function startBoard(room) {
   function canvasMenu(sx, sy, boardOnly = false) {
     const [wx, wy] = toWorld(sx, sy);
     const hit = boardOnly ? null : topHit(wx, wy, 7, true);
-    if (hit && hit.type === 'hw') { closePopovers(); if (S.tool !== 'select') setTool('select', { noToggle: true }); S.sel = new Set([hit.id]); invalidate(); updateSelBar(); return; }
     const row = (ic, label, f, cls = '', hint) => el('button', { class: 'mi ' + cls, onclick: () => { closePopovers(); f(); } }, el('span', { class: 'mi-l' }, el('span', { class: 'ic', html: actIcon(ic) }), label), hint ? el('span', { class: 'hint' }, hint) : null);
+    const insertRows = [
+      row('image', 'Вставить изображение…', () => pickFile([wx, wy], 'image/*')),
+      row('pdf', 'Вставить PDF…', () => pickFile([wx, wy], 'application/pdf,.pdf')),
+    ];
     if (hit) {
       if (!S.sel.has(hit.id)) S.sel = new Set([hit.id]);
       if (S.tool !== 'select') setTool('select', { noToggle: true });
       invalidate();
       const its = [...S.sel].map((id) => items.get(id)).filter(Boolean);
-      popoverAt(sx + 4, sy + 4, [el('div', { class: 'mh' }, its.length === 1 ? itemName(its[0]) : `Выделено: ${its.length}`), ...selectionActions(its).map((a) => row(a.ic, a.label, a.f, a.cls))]);
+      popoverAt(sx + 4, sy + 4, [el('div', { class: 'mh' }, its.length === 1 ? itemName(its[0]) : `Выделено: ${its.length}`), ...insertRows, ...selectionActions(its).map((a) => row(a.ic, a.label, a.f, a.cls))]);
     } else {
       popoverAt(sx + 4, sy + 4, [
         el('div', { class: 'mh' }, 'Доска'),
-        row('select', 'Выделить всё на листе', () => { setTool('select', { noToggle: true }); S.sel = new Set(pageItems().filter((i) => !i.locked).map((i) => i.id)); invalidate(); }, '', 'Ctrl+A'),
-        row('image', 'Вставить картинку или PDF…', () => pickFile([wx, wy]), '', 'I'),
+        ...insertRows,
+        row('select', 'Выделить всё на листе', () => { setTool('select', { noToggle: true }); S.sel = new Set(pageItems().filter((i) => !i.locked && !hiddenByShade(i)).map((i) => i.id)); invalidate(); }, '', 'Ctrl+A'),
         row('tex', 'Формулу сюда', () => openTexEditor(null, wx, wy), '', 'F'),
         row('graph', 'График сюда', () => openGraphEditor(null, wx, wy), '', 'G'),
         row('full', 'Показать всё', fitContent, '', 'Shift+1'),
         row('plus', 'Новый лист', () => addPage(), '', 'Shift+N'),
+        row('pen', 'Быстрые инструменты', () => radialMenu(sx, sy)),
       ]);
     }
   }
@@ -3924,10 +4010,13 @@ function startBoard(room) {
   const noteBg = (c) => ({ '#1e1e1e': '#e9ecef', '#1971c2': '#d0ebff', '#e03131': '#ffe3e3', '#2f9e44': '#d3f9d8', '#f08c00': '#ffe8cc', '#9c36b5': '#f3d9fa', '#fab005': '#fff3bf', '#ffffff': '#ffffff' }[c] || '#fff3bf');
 
   // ---------- инструменты и клавиши ----------
-  var hwPrev = 'pen';
   function setTool(t, opts = {}) {
     if (t === 'image') { pickFile(null); return; }
-    if (t === 'hw' && S.tool !== 'hw') hwPrev = S.tool;
+    if (t === 'laser' && S.tool === 'laser' && !opts.noToggle) t = laserReturnTool;
+    if (t === 'laser' && S.tool !== 'laser') {
+      if (gesture?.sid) finishGesture();
+      laserReturnTool = S.tool;
+    } else if (t !== 'laser') hideLaser();
     // ластик только стирает тем, что проводишь по доске; выделенное при выборе ластика не трогаем
     if (t === 'eraser' && S.sel.size) { S.sel = new Set(); invalidate(); }
     if (S.tool === t && !opts.noToggle && !(t === 'select' && S.autoBack)) { // V при автовыделении — просто остаёмся в выделении
@@ -3936,6 +4025,7 @@ function startBoard(room) {
     if (poly) finishPoly(false);
     if (S.justDrawn && t !== S.justDrawn.tool) dropJustDrawn(); // другой инструмент — это уже другое действие
     S.tool = t; S.autoBack = null; closeEditors(true);
+    if (t === 'laser' && hover && !S.space && !gesture) showLaser(hover.sx, hover.sy);
     if (INK_TOOLS.has(t) && prefs.lastInk !== t) { prefs.lastInk = t; savePrefs(); }
     for (const [gn, g] of Object.entries(GROUPS)) if (g.tools.includes(t)) { prefs['last_' + gn] = t; savePrefs(); }
     if (t !== 'select') { S.sel.clear(); }
@@ -3944,7 +4034,7 @@ function startBoard(room) {
   function updateCursor() {
     const c = INK_TOOLS.has(S.tool) ? penCursor(S.tool === 'hl' ? 'hl' : S.tool === 'dpen' ? 'dash' : 'pen', currentColor())
       : S.tool === 'eraser' ? (bigEraser() ? 'none' : eraserCursor(eraserRadius() * 2, prefs.eraserPrecise))
-      : S.tool === 'select' ? selectCursor() : { hand: 'grab', text: 'text' }[S.tool] || 'crosshair';
+      : S.tool === 'select' ? selectCursor() : { hand: 'grab', text: 'text', laser: 'none' }[S.tool] || 'crosshair';
     cvOver.style.cursor = S.space ? 'grab' : c;
     if (S.tool === 'eraser') invalidate(false); // большой ластик рисуется на доске — меняем его размер сразу
   }
@@ -4062,7 +4152,7 @@ function startBoard(room) {
     if (e.code === 'BracketLeft') k = '['; if (e.code === 'BracketRight') k = ']';
     if (e.code && /^Digit\d$/.test(e.code)) k = e.code.slice(5);
 
-    if (e.key === ' ' || e.code === 'Space') { if (!S.space) { S.space = true; updateCursor(); } e.preventDefault(); return; }
+    if (e.key === ' ' || e.code === 'Space') { if (!S.space) { hideLaser(); S.space = true; updateCursor(); } e.preventDefault(); return; }
     if (ctrl) {
       // Ctrl +, Ctrl −, Ctrl 0 — масштаб доски (а не всей страницы браузера)
       if (e.code === 'Equal' || e.code === 'NumpadAdd' || e.key === '+') { e.preventDefault(); zoomStep(1); return; }
@@ -4070,7 +4160,7 @@ function startBoard(room) {
       if (e.code === 'Digit0' || e.code === 'Numpad0') { e.preventDefault(); zoomAt(W / 2, H / 2, 1 / S.view.z); return; }
       if (k === 'z' && !e.shiftKey) { e.preventDefault(); doUndo(); }
       else if ((k === 'z' && e.shiftKey) || k === 'y') { e.preventDefault(); doRedo(); }
-      else if (k === 'a') { e.preventDefault(); S.sel = new Set(pageItems().filter((i) => !i.locked).map((i) => i.id)); if (S.tool !== 'select') { S.tool = 'select'; renderToolbar(); updateCursor(); } invalidate(false); }
+      else if (k === 'a') { e.preventDefault(); if (S.tool !== 'select') setTool('select', { noToggle: true }); S.sel = new Set(pageItems().filter((i) => !i.locked && !hiddenByShade(i)).map((i) => i.id)); invalidate(false); }
       else if (k === 'd') { e.preventDefault(); duplicate(); }
       else if (k === 's') { e.preventDefault(); exportLesson(); }
       else if (k === 'o') { e.preventDefault(); importLesson(); }
@@ -4121,23 +4211,22 @@ function startBoard(room) {
       e.preventDefault();
       if (e.repeat) return;
       let t = keyTool[k];
-      if (t === 'hw') return; // метки «Д/З» пока убраны
       if (t === 'line' && S.tool === 'line') t = 'dline'; // L, L — пунктирная
       // Короткое нажатие — инструмент остаётся. Зажала и поработала — после отпускания вернётся прежний.
-      if (SPRING_TOOLS.has(t) && !spring) spring = { code: e.code, prev: S.tool, used: false };
+      if (SPRING_TOOLS.has(t) && !spring) spring = { code: e.code, prev: S.tool, used: false, laserStart: t === 'laser' && S.tool !== 'laser' ? performance.now() : null };
       setTool(t);
     }
   });
-  const SPRING_TOOLS = new Set(['select', 'hand', 'pen', 'dpen', 'hl', 'eraser', 'line', 'dline', 'arrow', 'darrow', 'arrow2', 'arrowin', 'rect', 'ellipse', 'circle']);
+  const SPRING_TOOLS = new Set(['select', 'hand', 'pen', 'dpen', 'hl', 'eraser', 'laser', 'line', 'dline', 'arrow', 'darrow', 'arrow2', 'arrowin', 'rect', 'ellipse', 'circle']);
   let spring = null;
   function releaseSpring() {
     const sp = spring; spring = null;
-    if (!sp || !sp.used) return;
+    if (!sp || (!sp.used && !(sp.laserStart != null && S.tool === 'laser' && performance.now() - sp.laserStart >= 220))) return;
     const back = () => { if (S.tool !== sp.prev) setTool(sp.prev, { noToggle: true, keepSel: true }); };
     if (gesture) { const g = gesture; const end = g.end; g.end = (ev) => { end.call(g, ev); back(); }; } else back();
   }
   window.addEventListener('keyup', (e) => {
-    if (e.key === ' ' || e.code === 'Space') { S.space = false; updateCursor(); }
+    if (e.key === ' ' || e.code === 'Space') { S.space = false; updateCursor(); if (S.tool === 'laser' && hover && !gesture) showLaser(hover.sx, hover.sy); }
     if (spring && e.code === spring.code) releaseSpring();
   });
   window.addEventListener('blur', () => { S.space = false; updateCursor(); releaseSpring(); });
@@ -4200,7 +4289,7 @@ function startBoard(room) {
     await insertFiles(files, at);
   });
   document.body.append(fileIn);
-  function pickFile(at) { pickAt = at; fileIn.click(); }
+  function pickFile(at, accept = 'image/*,application/pdf,.pdf') { pickAt = at; fileIn.accept = accept; fileIn.click(); }
   let insertBatch = false;
   async function insertFiles(files, at) {
     S.sel = new Set(); insertBatch = true;
@@ -4307,9 +4396,8 @@ function startBoard(room) {
     drawBackground(cx, yMeta.get('bg') || 'grid', v, c.width, c.height);
     cx.setTransform(k, 0, 0, k, v.x, v.y);
     // в файле ответы под шторками не видны даже бледно
-    const secret = coveredSet(pageId);
     setShadePeek(false);
-    try { for (const it of a) { if (secret.has(it.id) || (it.type === 'shade' && it.open)) continue; drawItem(cx, it, null, k); } } finally { setShadePeek(tutorView()); }
+    try { for (const it of a) { if (hiddenByShade(it) || (it.type === 'shade' && it.open)) continue; drawItem(cx, it, null, k); } } finally { setShadePeek(false); }
     return c;
   }
   async function exportPng() {
@@ -4370,7 +4458,7 @@ function startBoard(room) {
       const r = tipEl.getBoundingClientRect(), z = zoomBar.getBoundingClientRect();
       let x = z.left - 10 - r.width, y = z.top + (z.height - r.height) / 2;
       const hits = (bx) => !(x + r.width + 6 <= bx.left || x - 6 >= bx.right || y + r.height + 6 <= bx.top || y - 6 >= bx.bottom);
-      const obst = [toolbar, selBar, hwBox, hwPop, mat?.el, urBar, ...popovers].filter((n) => n && !n.hidden && document.body.contains(n));
+      const obst = [toolbar, selBar, mat?.el, topLeft, topRight, ...popovers].filter((n) => n && !n.hidden && document.body.contains(n));
       if (x < 8 || obst.some((n) => hits(n.getBoundingClientRect()))) { x = z.right - r.width; y = z.top - 10 - r.height; }
       for (let k = 0; k < 6; k++) {
         const o = obst.find((n) => hits(n.getBoundingClientRect())); if (!o) break;
@@ -4461,7 +4549,7 @@ function startBoard(room) {
   };
   // Порядок по умолчанию: ладонь, выделение, ручки (основная, пунктир, маркер), ластик | фигуры | текст, формула, график, картинка | цвета.
   // Каждый может поменять порядок и спрятать лишнее: меню → «Кнопки на панели…» (хранится в этом браузере).
-  const BAR_DEFAULT = ['hand', 'select', 'pen', 'dpen', 'hl', 'eraser', '|', '@shapes', '|', 'text', 'tex', 'graph', 'image', 'hw'];
+  const BAR_DEFAULT = ['hand', 'select', 'pen', 'dpen', 'hl', 'eraser', '|', '@shapes', '|', 'text', 'tex', 'graph', 'image', 'laser'];
   const barOrder = () => {
     const known = new Set(BAR_DEFAULT.filter((b) => b !== '|'));
     let ord = Array.isArray(prefs.barOrder) ? prefs.barOrder.filter((b) => b === '|' || known.has(b)) : BAR_DEFAULT.slice();
@@ -4473,7 +4561,6 @@ function startBoard(room) {
     const out = [];
     for (const b of barOrder()) {
       if (b === '|') { if (out.length && out[out.length - 1] !== '|') out.push('|'); continue; }
-      if (b === 'hw') continue; // метки «Д/З» пока убраны
       if (!hidden.has(b)) out.push(b);
     }
     while (out[out.length - 1] === '|') out.pop();
@@ -4614,7 +4701,7 @@ function startBoard(room) {
       }
       const t = toolDef(b);
       const tb = el('button', {
-        class: 'tbtn' + (S.tool === t.id ? ' on' : ''), title: `${t.name} (${t.key})`, 'data-grp': 'size:' + t.id,
+        class: 'tbtn' + (S.tool === t.id ? ' on' : ''), title: `${t.name} (${t.key})${t.id === 'laser' ? ' — ' + t.hint : ''}`, 'aria-label': t.name, 'data-grp': 'size:' + t.id,
         // повторный щелчок по выбранному перу/ластику/тексту — открыть толщину
         onclick: () => {
           clearTimeout(hoverTimer);
@@ -4624,6 +4711,7 @@ function startBoard(room) {
           if (SIZE_OF[t.id] && !popOpen('size:' + t.id) && (wasOn || !penTapNow)) { const nb = toolbar.querySelector(`[data-grp="size:${t.id}"]`) || tb; openSizePop(t.id, nb); }
         },
       }, icon(toolIcon(t.id)));
+      if (t.id !== 'image') tb.setAttribute('aria-pressed', String(S.tool === t.id));
       if (SIZE_OF[t.id]) {
         tb.addEventListener('pointerenter', (e) => {
           if (e.pointerType !== 'mouse' || popOpen('size:' + t.id)) return;
@@ -4635,13 +4723,13 @@ function startBoard(room) {
     }
     toolbar.append(el('div', { class: 'sep' }));
     const cur = currentColor();
-    const colorBtns = () => COLORS.map((c, i) => el('button', { class: 'cbtn' + (c === cur ? ' on' : ''), title: `${COLOR_NAMES[i]} — ${i + 1}`, style: `--c:${c}`, onclick: () => { setColor(c); } }));
+    const colorBtns = () => COLORS.map((c, i) => el('button', { class: 'cbtn' + (c === cur ? ' on' : ''), title: `${COLOR_NAMES[i]} — ${i + 1}`, 'aria-label': COLOR_NAMES[i], 'aria-pressed': String(c === cur), style: `--c:${c};--tick:${i >= 6 ? '#263243' : 'white'}`, onclick: () => { if (popOpen('colors')) closeGroupPop(); setColor(c); } }));
     const vert = ['left', 'right'].includes(prefs.barPos);
     if (!vert) toolbar.append(el('div', { class: 'colors' }, colorBtns()));
-    else {
+    if (prefs.barPos !== 'bottom') {
       // сбоку цвета не занимают полпанели: одна кнопка текущего цвета, палитра — при наведении
-      const cb = el('button', { class: 'tbtn cur-color', 'data-grp': 'colors', title: 'Цвет (1–8)' }, el('span', { class: 'swatch', style: `--c:${cur}` }));
-      const openColors = () => { const pop = popover(cb, [el('div', { class: 'palette' }, colorBtns())]); pop.classList.add('pal-pop'); hoverPop(pop, cb, 'colors'); };
+      const cb = el('button', { class: 'tbtn cur-color', 'data-grp': 'colors', title: 'Цвет (1–8)', 'aria-label': 'Выбрать цвет' }, el('span', { class: 'swatch', style: `--c:${cur}` }), el('span', { class: 'tri' }));
+      const openColors = () => { const pop = popover(cb, [el('div', { class: 'palette' }, colorBtns())]); pop.classList.add('pal-pop'); pop.place(); hoverPop(pop, cb, 'colors'); };
       cb.addEventListener('pointerenter', (e) => { if (e.pointerType !== 'mouse' || popOpen('colors')) return; clearTimeout(hoverTimer); hoverTimer = setTimeout(() => { if (cb.isConnected && cb.matches(':hover') && !gesture) openColors(); }, HOVER_MS); });
       cb.addEventListener('pointerleave', (e) => { clearTimeout(hoverTimer); scheduleGroupClose(e); });
       cb.onclick = () => { clearTimeout(hoverTimer); if (!popOpen('colors')) openColors(); };
@@ -4690,10 +4778,19 @@ function startBoard(room) {
     requestAnimationFrame(() => { toolbar.progScroll = false; });
   }
   toolbar.addEventListener('scroll', () => { if (!toolbar.progScroll) toolbar.userScrolled = true; }, { passive: true });
+  toolbar.addEventListener('wheel', (e) => {
+    if (toolbar.classList.contains('vert') || toolbar.scrollWidth <= toolbar.clientWidth ||
+        e.ctrlKey || e.metaKey || Math.abs(e.deltaX) >= Math.abs(e.deltaY)) return;
+    e.preventDefault();
+    const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? toolbar.clientWidth : 1;
+    toolbar.scrollLeft += e.deltaY * unit;
+  }, { passive: false });
 
   const menuBtn = el('button', { class: 'tbtn', title: 'Меню', onclick: () => openMenu(menuBtn) }, icon('menu'));
   const pagesBox = el('div', { class: 'pages' });
   const titleBtn = el('button', { class: 'btitle', onclick: () => editTitle() });
+  const menuTitle = el('span');
+  const titleAction = el('button', { class: 'mi board-title-action', onclick: () => editTitle(menuBtn) }, menuTitle, icon('pen'));
   const titleTip = el('div', { class: 'ttip', hidden: true });
   titleBtn.addEventListener('pointerenter', () => { if (titleBtn.scrollWidth > titleBtn.clientWidth) { titleTip.textContent = boardTitle(); titleTip.hidden = false; const r = titleBtn.getBoundingClientRect(); titleTip.style.left = r.left + 'px'; titleTip.style.top = r.bottom + 6 + 'px'; } });
   titleBtn.addEventListener('pointerleave', () => { titleTip.hidden = true; });
@@ -4704,21 +4801,25 @@ function startBoard(room) {
   const boardTitle = () => yMeta.get('title') || '';
   function renderTitle() {
     const t = boardTitle();
-    titleBtn.textContent = t || 'Без названия'; titleBtn.classList.toggle('empty', !t);
-    titleBtn.title = t ? 'Переименовать доску' : 'Задать название доски';
+    titleBtn.hidden = !t;
+    titleBtn.textContent = t;
+    titleBtn.title = 'Переименовать доску';
+    titleTip.hidden = true;
+    menuTitle.textContent = t || 'Назвать доску…';
+    titleAction.setAttribute('aria-label', t ? 'Переименовать доску «' + t + '»' : 'Назвать доску');
     document.title = t ? t + ' · Lodl' : 'Lodl · онлайн-доска для занятий';
     const recent = LS.get('recent', []); const r = recent.find((x) => x.room === room);
     if (r && r.title !== t) { r.title = t; LS.set('recent', recent); if (SERVER && account()) pushBoard(r, LS.get('bfolderOf', {})[room]).catch(() => {}); }
   }
-  function editTitle() {
+  function editTitle(anchor = titleBtn) {
     titleTip.hidden = true;
-    const inp = el('input', { class: 'inp title-inp', maxlength: TITLE_MAX, value: boardTitle(), placeholder: 'Например: Алгебра — Петя' });
+    const inp = el('input', { class: 'inp title-inp', 'aria-label': 'Название доски', maxlength: TITLE_MAX, value: boardTitle(), placeholder: 'Например, Алгебра' });
     const counter = el('span', { class: 'small muted' });
     const upd = () => { counter.textContent = `${inp.value.length}/${TITLE_MAX}`; };
     inp.addEventListener('input', upd); upd();
     const save = () => { const v = inp.value.trim().slice(0, TITLE_MAX); doc.transact(() => yMeta.set('title', v), NOUNDO); closePopovers(); };
     inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') save(); if (e.key === 'Escape') closePopovers(); e.stopPropagation(); });
-    popover(titleBtn, [el('div', { class: 'mh' }, 'Название доски'), el('div', { class: 'row' }, inp), el('div', { class: 'row end' }, counter, el('button', { class: 'btn primary', onclick: save }, 'Сохранить'))]);
+    popover(anchor, [el('div', { class: 'mh' }, 'Название доски'), el('div', { class: 'row' }, inp), el('div', { class: 'row end' }, counter, el('button', { class: 'btn primary', onclick: save }, 'Сохранить'))]);
     inp.focus(); inp.select();
   }
   yMeta.observe(() => renderTitle());
@@ -4726,6 +4827,7 @@ function startBoard(room) {
     pagesBox.innerHTML = '';
     for (const p of pages()) {
       const b = el('button', { class: 'page' + (p.id === S.page ? ' on' : ''), 'data-page': p.id, title: p.name + ' — правая кнопка: переименовать, удалить и др.', onclick: () => setPage(p.id) }, p.name);
+      b.classList.toggle('numbered-page', /^Лист \d+$/.test(p.name));
       b.addEventListener('contextmenu', (e) => { e.preventDefault(); pageMenu(p.id, e.clientX, e.clientY); });
       pagesBox.append(b);
     }
@@ -4736,7 +4838,21 @@ function startBoard(room) {
     const bg = yMeta.get('bg') || 'grid';
     const item = (label, f, hint) => el('button', { class: 'mi', onclick: () => { closePopovers(); f(); } }, label, hint ? el('span', { class: 'hint' }, hint) : null);
     const bgBtn = (id, label) => el('button', { class: 'chip' + (bg === id ? ' on' : ''), onclick: () => { doc.transact(() => yMeta.set('bg', id), NOUNDO); closePopovers(); } }, label);
-    popover(anchor, [
+    const scaleLabel = el('output', { for: 'panel-size' }, prefs.panelScale + '%');
+    const scaleInput = el('input', { id: 'panel-size', type: 'range', min: 75, max: 175, step: 5, value: prefs.panelScale });
+    scaleInput.oninput = () => {
+      prefs.panelScale = Number(scaleInput.value);
+      scaleLabel.textContent = prefs.panelScale + '%';
+      document.documentElement.style.setProperty('--panel-scale', prefs.panelScale / 100);
+      layoutBars();
+      menu.place();
+    };
+    scaleInput.onchange = savePrefs;
+    const menu = popover(anchor, [
+      el('div', { class: 'panel-scale-control' },
+        el('label', { for: 'panel-size' }, 'Размер панелей', scaleLabel), scaleInput,
+        el('div', { class: 'panel-scale-ends' }, el('span', {}, 'Меньше'), el('span', {}, 'Больше'))),
+      titleAction,
       el('div', { class: 'mh' }, 'Фон'), el('div', { class: 'row' }, bgBtn('grid', 'Клетка'), bgBtn('lines', 'Линейка'), bgBtn('dots', 'Точки'), bgBtn('plain', 'Чисто')),
       el('div', { class: 'mh' }, 'Вставить'),
       item('Картинку или PDF…', () => pickFile(toWorld(W / 2 - 200, H / 4)), 'I, Ctrl+V'),
@@ -4809,7 +4925,7 @@ function startBoard(room) {
   const followBtn = el('button', { class: 'tbtn', title: 'Смотреть туда же, куда собеседник — Shift+F', onclick: () => toggleFollow() }, icon('eye'));
   const summonBtn = el('button', { class: 'tbtn', title: 'Позвать собеседника к себе — Shift+S', onclick: () => summon() }, icon('summon'));
   const zoomBtn = el('button', { class: 'zoom', title: 'Показать всё (Shift+1)', onclick: fitContent });
-  const exitBtn = el('button', { class: 'tbtn', title: 'К списку досок (всё уже сохранено)', onclick: () => { location.hash = ''; location.reload(); } }, icon('exit'));
+  const exitBtn = el('button', { class: 'tbtn', title: 'К списку досок (всё уже сохранено)', onclick: () => { location.hash = 'home'; location.reload(); } }, icon('exit'));
   // Ссылка для собеседника: одна кнопка — ссылка на эту доску уже в буфере, остаётся вставить в мессенджер
   const shareLink = () => location.protocol.startsWith('http') ? location.origin + location.pathname + '#r=' + room : null;
   const shareBtn = el('button', { class: 'tbtn', title: 'Скопировать ссылку на доску для собеседника', onclick: () => {
@@ -4817,20 +4933,10 @@ function startBoard(room) {
     if (!l) { showConnect(); return; }
     navigator.clipboard.writeText(l).then(() => toast('Ссылка скопирована'), () => uiDialog({ title: 'Ссылка на доску', text: 'Скопируйте вручную: выделите и нажмите Ctrl+C.', readonlyText: l, ok: 'Закрыть', cancel: null }));
   } }, icon('link'));
-  const rolePill = el('div', { class: 'role-pill top', hidden: true });
-  const paintRolePill = () => { rolePill.hidden = !prefs.role; rolePill.textContent = ROLE_NAMES[prefs.role] || ''; };
-  paintRolePill();
   const matBtn = el('button', { class: 'tbtn', title: 'Материалы. Картинки, PDF и заготовки по папкам', onclick: () => mat.toggle() }, icon('folder'), el('span', { class: 'tlock', html: ICONS.lock }));
   const paintMatBtn = () => matBtn.classList.toggle('pro-locked', ACCOUNTS && !isPro());
   paintMatBtn(); onAccount(paintMatBtn);
-  topRight.append(...[rolePill, statusBtn, shareBtn, followBtn, ACCOUNTS ? matBtn : null, el('div', { class: 'sep' }), exitBtn].filter(Boolean));
-  // до конца подарка Про семь дней и меньше: напоминаем при каждом открытии доски
-  setTimeout(() => {
-    const n = ACCOUNTS && trialNag(); if (!n) return;
-    // под верхними панелями, чтобы не закрывать инструменты
-    let y = 12; for (const e of document.querySelectorAll('.bar')) { const r = e.getBoundingClientRect(); if (r.height && r.height < 140 && r.top < 160) y = Math.max(y, r.bottom + 10); }
-    n.style.top = Math.round(y) + 'px'; document.body.append(n);
-  }, 1200);
+  topRight.append(...[statusBtn, shareBtn, ACCOUNTS ? matBtn : null, exitBtn].filter(Boolean));
   // Заготовка из Материалов: те же объекты, что были выделены, — по центру точки
   function insertClip(arr, at) {
     if (!arr?.length) return;
@@ -4873,6 +4979,7 @@ function startBoard(room) {
     if (W <= 600) { pe.style.cssText = ''; return; }
     const tr = topRight.getBoundingClientRect(), tb = toolbar.getBoundingClientRect(), zb = zoomBar.getBoundingClientRect();
     let top = tr.bottom + 8, bottom = H - zb.top + 8, right = 10;
+    if (document.body.classList.contains('side-columns')) { top = tb.bottom + 8; right = W - tr.left + 8; }
     const overlapsX = tb.right > W - right - PW && tb.left < W - right;
     if (overlapsX && !toolbar.classList.contains('vert')) {
       if (tb.top < H / 2) top = Math.max(top, tb.bottom + 8); else bottom = Math.max(bottom, H - tb.top + 8);
@@ -4890,126 +4997,6 @@ function startBoard(room) {
     if (mat.el.contains(t) || matBtn.contains(t) || t.closest?.('.mat-menu, .modal, .am-back, .mat-ghost')) return;
     mat.close();
   }, true);
-  // ---------- домашнее задание: список меток ----------
-  // Внизу слева. Нажатие на название переносит к метке, кнопка настроек раскрывает название, размер, прозрачность и замок.
-  const hwBox = el('div', { class: 'bar hwbox', hidden: true });
-  app.append(hwBox);
-  hwBox.addEventListener('wheel', (e) => e.stopPropagation(), { passive: true });
-  const hwDone = () => LS.get('hwDone:' + room, {});
-  let hwOpen = LS.get('hwOpen', true), hwKey = '', hwEdit = null;
-  // ученик может менять метку, если репетитор её не запер
-  const canEditHw = (m) => tutorView() || !m.lockEdit;
-  function collapseHw() { if (hwOpen && !hwBox.hidden) { hwOpen = false; if (hwPop) closeHwPanel(); hwEdit = null; hwKey = ''; renderHw(); } }
-  // Отдельная панель настроек метки — рядом со списком
-  let hwPop = null;
-  function closeHwPanel() { if (hwPop) { hwPop.remove(); hwPop = null; document.removeEventListener('pointerdown', hwPopOut, true); } if (hwEdit) { hwEdit = null; hwKey = ''; renderHw(); } }
-  function hwPopOut(e) { if (hwPop && !hwPop.contains(e.target) && !e.target.closest?.('.hw-set, .modal')) closeHwPanel(); }
-  function openHwPanel(id) {
-    if (hwPop) { const same = hwEdit === id; closeHwPanel(); if (same) return; }
-    const m = items.get(id); if (!m) return;
-    hwEdit = id; hwKey = ''; renderHw();
-    const name = el('input', { class: 'hwq-inp', value: m.name ?? ('Д/З ' + (m.n || '')), maxlength: 40, placeholder: 'Название' });
-    const ok = el('button', { class: 'hwq-ok', title: 'Сохранить (Enter)', html: ICONS.check });
-    const save = () => { const v = name.value; renameHw(id, v); ok.classList.remove('dirty'); name.blur(); };
-    ok.addEventListener('click', save);
-    name.addEventListener('input', () => ok.classList.add('dirty'));
-    name.addEventListener('keydown', (e) => { e.stopPropagation(); if (e.key === 'Enter') save(); if (e.key === 'Escape') closeHwPanel(); });
-    const [size, opac] = hwSliders(id, 'hwq-sl');
-    const sec = (title, ...kids) => el('div', { class: 'hwq-sec' }, el('div', { class: 'hwq-lbl' }, title), ...kids);
-    const parts = [
-      el('div', { class: 'hwq-head' }, el('span', { class: 'ic', html: ICONS.hw }), el('b', {}, 'Метка'), el('button', { class: 'hwq-x', title: 'Закрыть', onclick: closeHwPanel }, '×')),
-      sec('Название', el('div', { class: 'hwq-row' }, name, ok)),
-      sec('Размер', size),
-      sec('Прозрачность', opac),
-    ];
-    if (tutorView()) {
-      const sw = el('button', { class: 'hwq-switch' + (m.lockEdit ? '' : ' on'), role: 'switch' });
-      sw.addEventListener('click', () => { const cur = items.get(id); if (!cur) return; act(() => setFields(id, { lockEdit: !cur.lockEdit })); sw.classList.toggle('on', !!cur.lockEdit); });
-      parts.push(el('label', { class: 'hwq-line' }, el('span', {}, 'Ученик может менять метку'), sw));
-    }
-    parts.push(el('button', { class: 'hwq-del', onclick: () => { act(() => yItems.delete(id)); S.sel.delete(id); closeHwPanel(); invalidate(); } }, el('span', { class: 'ic', html: ICONS.trash }), 'Удалить метку'));
-    hwPop = el('div', { class: 'hwq' }, ...parts);
-    hwPop.addEventListener('keydown', (e) => e.stopPropagation());
-    document.body.append(hwPop);
-    // справа от списка, нижними краями вровень; на узком экране — над списком
-    const r = hwBox.getBoundingClientRect(), w = hwPop.offsetWidth, h = hwPop.offsetHeight;
-    if (r.right + 10 + w <= W - 8) { hwPop.style.left = Math.round(r.right + 10) + 'px'; hwPop.style.top = Math.round(Math.max(8, r.bottom - h)) + 'px'; }
-    else { hwPop.style.left = Math.round(Math.max(8, r.left)) + 'px'; hwPop.style.top = Math.round(Math.max(8, r.top - h - 10)) + 'px'; }
-    setTimeout(() => document.addEventListener('pointerdown', hwPopOut, true), 0);
-  }
-  // Метки «Д/З» пока убраны: инструмента и списка нет, старые метки на досках остаются
-  const HW_OFF = true;
-  function renderHw() {
-    if (HW_OFF) { hwBox.hidden = true; return; }
-    const marks = [...items.values()].filter((i) => i.type === 'hw' && pages().some((p) => p.id === i.page));
-    const ord = new Map(pages().map((p, k) => [p.id, k]));
-    marks.sort((a, b) => (ord.get(a.page) - ord.get(b.page)) || (a.n - b.n));
-    const done = hwDone();
-    if (hwBox.contains(document.activeElement) && document.activeElement.tagName === 'INPUT' && document.activeElement.type !== 'range') return; // пишут название — не мешаем
-    const key = hwOpen + '|' + hwEdit + '|' + marks.map((m) => [m.id, m.name, m.page, m.lockEdit, done[m.id] ? 1 : 0].join(':')).join(',') + pages().map((p) => p.name).join(',');
-    if (key === hwKey) return; hwKey = key;
-    hwBox.hidden = !marks.length; hwBox.innerHTML = '';
-    if (!marks.length) return;
-    const left = marks.filter((m) => !done[m.id]).length;
-    hwBox.append(el('button', { class: 'hw-head', onclick: () => { hwOpen = !hwOpen; LS.set('hwOpen', hwOpen); hwEdit = null; renderHw(); } },
-      el('span', { class: 'ic', html: ICONS.hw }), el('b', {}, 'Домашнее задание'), el('span', { class: 'hw-cnt' + (left ? '' : ' ok') }, left ? String(left) : '✓'), el('span', { class: 'hw-tri' + (hwOpen ? ' on' : '') })));
-    if (!hwOpen) return;
-    const pname = (id) => (pages().length > 1 ? pages().find((p) => p.id === id)?.name || '' : ''); // лист пишем, только если листов несколько
-    const list = el('div', { class: 'hw-list' });
-    for (const m of marks) {
-      const isDone = !!done[m.id];
-      list.append(el('div', { class: 'hw-row' + (isDone ? ' done' : '') + (hwEdit === m.id ? ' open' : '') },
-        el('button', { class: 'hw-check', title: isDone ? 'Отметить как невыполненное' : 'Отметить как выполненное', onclick: () => { const d = hwDone(); if (d[m.id]) delete d[m.id]; else d[m.id] = 1; LS.set('hwDone:' + room, d); renderHw(); } }, isDone ? '✓' : ''),
-        el('button', { class: 'hw-go', title: 'Перейти к заданию', onclick: () => goToHw(m.id) }, el('b', {}, m.name ?? ('Д/З ' + m.n)), el('span', {}, pname(m.page))),
-        m.lockEdit ? el('span', { class: 'hw-lk', title: 'Ученик не может менять эту метку', html: ICONS.lock }) : null,
-        canEditHw(m) ? el('button', { class: 'hw-set' + (hwEdit === m.id ? ' on' : ''), title: 'Настроить метку', html: ICONS.tune, onclick: () => openHwPanel(m.id) }) : null));
-    }
-    hwBox.append(list);
-  }
-  // ползунки размера и прозрачности — одни и те же в списке и в панели над выделенной меткой
-  function hwSliders(id, cls) {
-    const cur = () => items.get(id);
-    const slider = (icn, label, min, max, step, get, set, fmt) => {
-      const val = el('span', { class: 'hw-val' }, fmt(get()));
-      const r = el('input', { type: 'range', class: 'sz-range', min, max, step, value: get() });
-      let first = true;
-      r.addEventListener('input', () => { if (!cur()) return; if (first) { undo.stopCapturing(); first = false; } act(() => set(+r.value)); val.textContent = fmt(+r.value); });
-      r.addEventListener('change', () => { first = true; r.blur(); });
-      return el('label', { class: cls, title: label }, el('span', { class: 'ic', html: ICONS[icn] }), r, val);
-    };
-    // размер меняем от острия значка: метка остаётся там, куда указывает
-    const setSize = (v) => { const m = cur(), g = hwGeom(m), s0 = m.s || 1, tipX = m.x + (g.pw / 2) * s0, tipY = m.y + g.sz * s0; setFields(id, { sz: v, x: tipX - v * 0.36 * s0, y: tipY - v * s0 }); };
-    return [
-      slider('sizeLine', 'Размер', 20, 280, 2, () => cur()?.sz || 48, setSize, (v) => String(v)),
-      slider('eye', 'Прозрачность', 0, 100, 5, () => Math.round((cur()?.op ?? 1) * 100), (v) => setFields(id, { op: v / 100 }), (v) => v + '%'),
-    ];
-  }
-  // замок (только у репетитора) и удаление
-  function hwActions(m, after) {
-    const row = el('div', { class: 'hw-acts' });
-    if (tutorView()) {
-      const locked = !!m.lockEdit;
-      row.append(el('button', { class: 'hw-act' + (locked ? ' on' : ''), title: locked ? 'Разрешить ученику менять метку' : 'Запретить ученику менять метку', onclick: () => { act(() => setFields(m.id, { lockEdit: !locked })); after?.(); } },
-        el('span', { class: 'ic', html: ICONS.lock })));
-    }
-    row.append(el('button', { class: 'hw-act danger', title: 'Удалить метку', onclick: () => { act(() => yItems.delete(m.id)); S.sel.delete(m.id); after?.(); invalidate(); } }, el('span', { class: 'ic', html: ICONS.trash })));
-    return row;
-  }
-  // переход к метке: доска сдвигается так, чтобы метка оказалась в центре, масштаб не меняется; метка коротко подсвечивается
-  function goToHw(id) {
-    const m = items.get(id); if (!m) return;
-    const z = S.view.z;
-    if (m.page !== S.page) { setPage(m.page); S.view.z = z; }
-    const g = hwGeom(m), s0 = m.s || 1, cx = m.x + (g.pw / 2) * s0, cy = m.y + (g.sz / 2) * s0;
-    flyTo({ z, x: W / 2 - cx * z, y: H / 2 - cy * z }, 380);
-    S.sel = new Set(); invalidate();
-    const d = Math.max(40, g.sz * s0 * z * 1.5);
-    const ring = el('div', { class: 'hw-pulse', style: `left:${W / 2 - d / 2}px;top:${H / 2 - d / 2}px;width:${d}px;height:${d}px` });
-    setTimeout(() => { document.body.append(ring); setTimeout(() => ring.remove(), 1500); }, 300);
-  }
-  function renameHw(id, name) { const v = (name || '').trim().slice(0, 40); if (items.get(id)) act(() => setFields(id, { name: v || 'Д/З' })); }
-  yItems.observeDeep(() => renderHw()); yPages.observeDeep(() => { hwKey = ''; renderHw(); });
-
   // ---------- история доски ----------
   const plainItem = (it) => { const r = {}; for (const [k, v] of Object.entries(it)) if (!k.startsWith('_')) r[k] = v; return JSON.parse(JSON.stringify(r)); };
   function boardState() {
@@ -5020,8 +5007,7 @@ function startBoard(room) {
   var hist = versionHistory({
     room, doc, skipOrigin: idb, whenSynced: idb.whenSynced, currentPage: () => S.page, toast: (m) => toast(m, 3500),
     addSheet: (name, its) => { const nid = addPage(name, S.page); act(() => cloneItems(its, () => ({ page: nid }))); },
-    student: () => !tutorView(),
-    secret: (it) => { if (tutorView() || it.type === 'hw' || it.type === 'shade') return false; const live = items.get(it.id); return !!live && hiddenByShade(live); },
+    secret: (it) => { if (it.type === 'shade') return false; const live = items.get(it.id); return !!live && hiddenByShade(live); },
     allowed: () => isPro(), openPro: () => openPro({ feature: 'history' }),
   });
   // ---------- шаблоны уроков ----------
@@ -5093,21 +5079,20 @@ function startBoard(room) {
     };
     btn.addEventListener('pointerdown', (e) => {
       if (e.button !== 0) return;
-      e.preventDefault(); stop(); zoomStep(d);
+      e.preventDefault(); btn.setPointerCapture(e.pointerId); stop(); zoomStep(d);
       timer = setTimeout(() => { t0 = last = performance.now(); raf = requestAnimationFrame(tick); }, 380);
       const up = () => { stop(); removeEventListener('pointerup', up, true); removeEventListener('pointercancel', up, true); removeEventListener('blur', up); };
       addEventListener('pointerup', up, true); addEventListener('pointercancel', up, true); addEventListener('blur', up);
     });
+    for (const event of ['contextmenu', 'selectstart', 'dragstart']) btn.addEventListener(event, (e) => e.preventDefault());
     btn.addEventListener('click', (e) => { if (e.detail === 0) zoomStep(d); }); // с клавиатуры (Enter, пробел)
     return btn;
   }
-  // Отменить / вернуть — сверху, сразу справа от названия и листов. На узком экране, где сверху нет места, — снизу у масштаба.
-  const urBtns = [
+  topLeft.append(
+    el('div', { class: 'sep' }),
     el('button', { class: 'tbtn', title: 'Отменить своё действие — Ctrl+Z', onclick: doUndo }, icon('undo')),
-    el('button', { class: 'tbtn', title: 'Вернуть — Ctrl+Shift+Z или Ctrl+Y', onclick: doRedo }, icon('redo'))];
-  const urSep = el('div', { class: 'sep' });
-  const urBar = el('div', { class: 'bar urbar' }, ...urBtns);
-  app.append(urBar);
+    el('button', { class: 'tbtn', title: 'Вернуть — Ctrl+Shift+Z или Ctrl+Y', onclick: doRedo }, icon('redo'))
+  );
   // Снизу справа — масштаб
   const zoomBar = el('div', { class: 'bar zoombar' },
     holdZoom(el('button', { class: 'tbtn', title: 'Отдалить (Ctrl −). Зажмите, чтобы отдалять плавно' }, icon('minus')), -1),
@@ -5115,10 +5100,7 @@ function startBoard(room) {
     holdZoom(el('button', { class: 'tbtn', title: 'Приблизить (Ctrl +). Зажмите, чтобы приближать плавно' }, icon('plus')), 1));
   document.body.append(zoomBar);
   function renderZoom() { const pc = S.view.z * 100; zoomBtn.textContent = (pc >= 9.95 ? String(Math.round(pc)) : String(Math.round(pc * 10) / 10).replace('.', ',')) + '%'; }
-  // Панель инструментов всегда строго по центру. Строку выбираем только по ширине окна
-  // (левая и правая панели имеют фиксированную наибольшую ширину), поэтому при смене инструмента,
-  // названия или статуса она не сдвигается ни на пиксель.
-  const BAR_LIFT = 30, ROW2 = 64; // нижняя панель приподнята от края; второй ряд сверху — на 10px ниже плашек
+  const BAR_LIFT = 30;
   // Панель: сверху (по умолчанию), снизу или справа — выбирается в меню
   // «Что нового» — справа сверху, под кнопкой выхода; если там панель инструментов — рядом с ней, не поверх
   function placeWhatsNew() {
@@ -5129,21 +5111,33 @@ function startBoard(room) {
     if (hit()) { if (toolbar.classList.contains('vert')) right = W - tb.left + 8; else top = tb.bottom + 8; }
     whatsNew.style.right = Math.round(right) + 'px'; whatsNew.style.top = Math.round(top) + 'px';
   }
-  function placeUndo() {
-    // «Отменить» и «Вернуть» живут внизу, слева от масштаба: верх свободнее, а рука с мышью и так чаще внизу справа
-    if (urBtns[0].parentNode !== zoomBar) zoomBar.prepend(...urBtns, urSep);
-    urBar.hidden = true;
-  }
-  new ResizeObserver(() => placeUndo()).observe(topLeft);
   function layoutBars() {
-    placeUndo(); queueMicrotask(placeWhatsNew); queueMicrotask(() => { if (typeof placeMat === 'function') placeMat(); });
+    queueMicrotask(placeWhatsNew); queueMicrotask(() => { if (typeof placeMat === 'function') placeMat(); });
     const pos = prefs.barPos || 'top';
     toolbar.classList.toggle('vert', pos === 'right' || pos === 'left');
     document.body.dataset.bar = pos;
+    const sideColumns = pos === 'top' && (prefs.panelScale >= 105 || W <= 720);
+    document.body.classList.toggle('side-columns', sideColumns);
     toolbar.style.right = ''; toolbar.style.bottom = '';
+    toolbar.style.width = '';
+    const rightEdge = topRight.getBoundingClientRect().left - 8;
+    const leftBudget = rightEdge - topLeft.offsetLeft;
+    // Many sheets scroll inside the left panel instead of consuming the tool strip.
+    const sheetPanelBudget = Math.max(310 * prefs.panelScale / 100, W / 3);
+    topLeft.style.maxWidth = Math.max(0, pos === 'top' && !sideColumns ? Math.min(leftBudget, sheetPanelBudget) : leftBudget) + 'px';
+    const belowHeader = Math.ceil(Math.max(topLeft.getBoundingClientRect().bottom, topRight.getBoundingClientRect().bottom)) + 8;
     let bottomUsed = 0;
-    if (pos === 'right' || pos === 'left') {
-      const top = 62, avail = H - top - 10; // масштаб уходит левее панели, панель может занять всю высоту
+    if (pos === 'top') {
+      toolbar.style.maxHeight = '';
+      const start = topLeft.getBoundingClientRect().right + 8;
+      toolbar.style.width = Math.max(0, rightEdge - start) + 'px';
+      toolbar.classList.remove('fold-colors');
+      toolbar.classList.toggle('fold-colors', toolbar.scrollWidth > toolbar.clientWidth + 1);
+      toolbar.style.left = start + 'px';
+      toolbar.style.top = topLeft.offsetTop + 'px';
+      toasts.style.top = toolbar.getBoundingClientRect().bottom + 8 + 'px';
+    } else if (pos === 'right' || pos === 'left') {
+      const top = belowHeader, avail = H - top - 10;
       toolbar.style.maxHeight = avail + 'px';
       const th = toolbar.offsetHeight;
       toolbar.style.left = (pos === 'right' ? W - toolbar.offsetWidth - 10 : 10) + 'px';
@@ -5152,28 +5146,11 @@ function startBoard(room) {
     } else {
       toolbar.style.maxHeight = '';
       // Панель стоит посередине между соседними плашками, на равных расстояниях от их краёв.
-      // Сверху соседи — левая плашка (меню, название, листы) и правая (статус, ссылка, выход):
-      // помещается между ними — в одну строку, нет — во второй ряд, но середина та же.
-      // Снизу соседи — левый край экрана и плашка масштаба справа.
-      const tw = toolbar.offsetWidth;
-      let a, b;
-      if (pos === 'bottom') { a = 0; b = W - 10 - zoomBar.offsetWidth; }
-      else { a = topLeft.getBoundingClientRect().right; b = topRight.getBoundingClientRect().left; }
-      let left = Math.round((a + b - tw) / 2);
-      const fitsBetween = left >= a + 10 && left + tw <= b - 10;
-      if (pos === 'bottom' && !fitsBetween) left = Math.round((W - tw) / 2); // не влезает рядом с масштабом — по центру экрана, масштаб поднимется над ней
-      left = clamp(left, 10, Math.max(10, W - tw - 10));
-      toolbar.style.left = left + 'px';
-      if (pos === 'bottom') {
-        toolbar.style.top = H - toolbar.offsetHeight - BAR_LIFT + 'px'; // приподнята от края экрана
-        toasts.style.top = '62px';
-        bottomUsed = toolbar.offsetHeight + BAR_LIFT;
-      } else {
-        // второй ряд — с тем же отступом 10px от верхних плашек, что и от края экрана
-        const top = fitsBetween ? 10 : ROW2;
-        toolbar.style.top = top + 'px';
-        toasts.style.top = top + toolbar.offsetHeight + 8 + 'px';
-      }
+      const tw = toolbar.offsetWidth, available = W - 10 - zoomBar.offsetWidth;
+      toolbar.style.left = Math.max(10, Math.round(((available >= tw + 20 ? available : W) - tw) / 2)) + 'px';
+      toolbar.style.top = H - toolbar.offsetHeight - BAR_LIFT + 'px';
+      toasts.style.top = belowHeader + 'px';
+      bottomUsed = toolbar.offsetHeight + BAR_LIFT;
     }
     // масштаб и строка «новая версия» не должны наезжать на нижнюю панель
     const tb = toolbar.getBoundingClientRect();
@@ -5193,31 +5170,25 @@ function startBoard(room) {
     else if (st.peerState === 'waiting' || st.nostrOpen > 0 || st.relayOpen) { cls = 'yellow'; text = 'Ожидание подключения'; }
     else if (age < 15000) { cls = 'yellow'; text = 'Подключение…'; }
     else { cls = 'red'; text = 'Сервер недоступен'; }
-    statusBtn.title = peer ? `Связь через: ${peer.via.map((v) => ({ peer: 'PeerJS', nostr: 'Nostr', relay: 'сервер Lodl', manual: 'ручной код' }[v] || v)).join(', ')}` : 'Код доски и ручное подключение';
     statusBtn.className = 'status ' + cls; statusBtn.innerHTML = '';
-    statusBtn.append(el('span', { class: 'led' }), el('span', { class: 'st-txt' }, text)); statusBtn.title = text;
+    statusBtn.append(el('span', { class: 'led' })); statusBtn.title = text; statusBtn.setAttribute('aria-label', text);
     followBtn.classList.toggle('on', !!S.follow);
     followBtn.disabled = !peer; summonBtn.disabled = !peer;
   }
   hub.on('status', (st) => {
     const had = renderStatus.lastPeers || 0; renderStatus.lastPeers = st.peers.length;
-    if (st.peers.length > had) {
-      const pr = st.peers[st.peers.length - 1];
-      const who = pr.role === 'student' ? 'Подключился ученик' : pr.role === 'tutor' ? 'Подключился репетитор' : 'Подключился собеседник';
-      toast(`${who}: ${pr.name}`); sendView();
-    }
-    if (st.peers.length < had) toast('Собеседник отключился');
+    if (st.peers.length > had) sendView();
     renderStatus(st);
   });
   function toggleFollow() {
     const peer = hub.status().peers[0];
-    if (!peer) { toast('Собеседник не подключён'); return; }
+    if (!peer) return;
     S.follow = S.follow ? null : peer.id;
     if (S.follow) { const p = peersById.get(peer.id); if (p?.view) goToPeer(p.view); }
     renderStatus();
   }
   function summon() {
-    const peer = hub.status().peers[0]; if (!peer) { toast('Собеседник не подключён'); return; }
+    const peer = hub.status().peers[0]; if (!peer) return;
     hub.broadcast({ t: 'summon', name: me.name, view: viewMsg() });
   }
 
@@ -5264,7 +5235,7 @@ function startBoard(room) {
         link ? el('button', { class: 'btn', onclick: () => copy(link, 'Ссылка скопирована') }, 'Копировать ссылку') : null),
       el('div', { class: 'small' }, st.peers.length ? `На связи: ${st.peers.map((p) => p.name).join(', ')}` : 'Собеседник пока не подключён'),
       // о серверах пишем, только когда со связью беда, и без технических названий
-      (st.peerState === 'waiting' || st.peerState === 'connected' || st.nostrOpen > 0) ? null
+      (st.peerState === 'waiting' || st.peerState === 'connected' || st.nostrOpen > 0 || st.relayOpen || st.peers.length) ? null
         : el('div', { class: 'small muted' }, st.peerState === 'connecting' ? 'Подключаюсь к серверу…' : 'Нет связи с сервером. Проверьте интернет или подключитесь вручную, это описано ниже.'),
       el('label', {}, 'Ваше имя', nameIn),
       manual,
@@ -5318,7 +5289,7 @@ function startBoard(room) {
   function showHelp() {
     const rows = [
       ['Инструменты', ''],
-      ...TOOLS.filter((t) => !t.sep && t.key && !t.hidden && t.id !== 'hw').map((t) => [t.name + (t.hint ? ` (${t.hint})` : ''), t.key]),
+      ...TOOLS.filter((t) => !t.sep && t.key && !t.hidden).map((t) => [t.name + (t.hint ? ` (${t.hint})` : ''), t.key]),
       ['Цвета 1–8, толщина', '1 … 8, [ ]'],
       ['Отменить своё / вернуть', 'Ctrl+Z / Ctrl+Shift+Z, Ctrl+Y'],
       ['Удалить выделенное', 'Delete'],
@@ -5332,7 +5303,8 @@ function startBoard(room) {
       ['Выделить закреплённое', 'Alt+клик'],
       ['Изменить текст/формулу/график', 'двойной клик или Enter'],
       ['Двигать доску', 'Пробел+тянуть, правая или средняя кнопка, кнопка пера'],
-      ['Быстрое меню (инструменты и цвета)', 'правый щелчок или кнопка пера по пустому месту'],
+      ['Вставить изображение или PDF в выбранное место', 'правый щелчок по доске'],
+      ['Быстрые инструменты и цвета', 'правый щелчок → «Быстрые инструменты» или кнопка пера по пустому месту'],
       ['Инструмент на время', 'удерживайте клавишу — после отпускания вернётся прежний'],
       ['Масштаб', 'Ctrl+колесо, Ctrl+= / Ctrl+-, Ctrl+0 — 100%'],
       ['Показать всё', 'Shift+1'],
@@ -5350,20 +5322,15 @@ function startBoard(room) {
 
   // ---------- запуск ----------
   resize(); renderToolbar(); updateCursor(); renderStatus(); renderZoom();
-  // ---------- статус «репетитор / ученик» и счётчик ----------
-  // Спрашиваем один раз; браузер запоминает. Без имён и регистрации — только для подсчёта.
-  function askRole() { roleDialog(() => { paintRolePill(); countVisit(); }); }
-  // GoatCounter: без cookie и личных данных. Считаем: открытие доски, статус и доску (код доски — зашифрованный).
+  // GoatCounter: без cookie и личных данных. Считаем открытие доски (код доски — зашифрованный).
   const GC_CODE = 'doska-mira';
   let gcReady = null;
   function countVisit() {
-    if (!GC_CODE || location.protocol === 'file:') return;
+    if (!GC_CODE || standaloneDemo || location.protocol === 'file:') return;
     const send = () => {
       const h = [...room].reduce((a, c) => (Math.imul(a, 31) + c.charCodeAt(0)) >>> 0, 7).toString(36);
-      const role = prefs.role || 'unknown';
       try {
         window.goatcounter.count({ path: '/open', title: 'Открыли доску' });
-        window.goatcounter.count({ path: 'role-' + role, title: role === 'tutor' ? 'Репетитор' : role === 'student' ? 'Ученик' : 'Без статуса', event: true });
         window.goatcounter.count({ path: 'board-' + h, title: 'Lodl', event: true });
       } catch {}
     };
@@ -5399,7 +5366,7 @@ function startBoard(room) {
     renderPages(); invalidate();
     hub.startTabs(room);
     if (!/[?&]nopeer\b/.test(location.search)) hub.startPeer(room);
-    if (!prefs.role && !/[?&]nopeer\b/.test(location.search)) askRole(); else countVisit(); // в тестах (nopeer) не спрашиваем
+    countVisit();
     window.__doska = { eraseR: () => eraseR(), remotePv, peersById, peerAct, goToPeer, solidSel: () => solidSel(), solidHit: (x, y) => { const so = solidSel(); return so ? solidHit(so, x, y) : 'nosel'; }, STATS, dbg: () => gesture && gesture.dbg && gesture.dbg(), doc, S, items, hub, setTool, act, addItem, pageItems, toWorld, toScreen, undo, selectionBox: () => selectionBox(), handles: () => handles(selectionBox()), Y, setPage, pages, viewByPage, hist: () => hist, mat: () => mat }; window.__MC = ManualConnect;
   };
   // Доска из шаблона: листы и объекты шаблона добавляются до того, как заведётся пустой «Лист 1»

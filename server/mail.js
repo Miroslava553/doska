@@ -67,7 +67,10 @@ const textOf = (m) => [m.title, '', ...m.blocks.map((b) => b.code || b.text || b
 async function send(to, kind, data) {
   const m = T[kind](data);
   const t = tr();
-  if (!t) { console.log(`[письмо не отправлено: почта не настроена] ${to}: ${m.subject}`); return; }
-  await t.sendMail({ from: env.MAIL_FROM || `Lodl <no-reply@${new URL(data.site).hostname}>`, to, ...(data.replyTo ? { replyTo: data.replyTo } : {}), subject: m.subject, text: textOf(m), html: layout({ site: data.site, ...m }) });
+  if (!t) throw new Error('Почта не настроена');
+  const from = env.MAIL_FROM || (env.SMTP_USER ? `Lodl <${env.SMTP_USER}>` : '');
+  if (!from) throw new Error('Адрес отправителя не настроен');
+  const result = await t.sendMail({ from, to, ...(data.replyTo ? { replyTo: data.replyTo } : {}), subject: m.subject, text: textOf(m), html: layout({ site: data.site, ...m }) });
+  if (!result.accepted?.some((address) => address.toLowerCase() === to.toLowerCase())) throw new Error('Почтовый сервер не принял адрес получателя');
 }
 module.exports = { send, ready, preview: (kind, data) => layout({ site: data.site, ...T[kind](data) }) };

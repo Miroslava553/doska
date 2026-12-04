@@ -19,7 +19,7 @@ input, textarea, select { font: inherit; color: inherit; -webkit-user-select: te
 
 .bar { position: fixed; z-index: 5; display: flex; align-items: center; gap: 2px; background: var(--panel);
   border-radius: var(--r); box-shadow: var(--shadow); padding: 4px; }
-.tl { top: 10px; left: 10px; max-width: min(400px, calc(100vw - 460px)); min-width: 120px; }
+.tl { top: 10px; left: 10px; max-width: min(510px, calc(100vw - 190px)); min-width: 120px; }
 .toolbar { top: 10px; left: 10px; max-width: calc(100vw - 20px); overflow-x: auto; scrollbar-width: none; }
 .toolbar::-webkit-scrollbar { display: none; }
 .tr { top: 10px; right: 10px; }
@@ -53,7 +53,7 @@ input, textarea, select { font: inherit; color: inherit; -webkit-user-select: te
 .page.on { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
 .page.add { font-size: 18px; padding: 0 9px; }
 
-.status { display: flex; align-items: center; gap: 7px; border: 0; background: none; height: 36px; padding: 0 10px; border-radius: 8px; width: 176px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.status { display: grid; place-items: center; flex: none; border: 0; background: none; width: 36px; height: 36px; padding: 0; border-radius: 8px; }
 .status:hover { background: #f3f4f6; }
 .led { width: 9px; height: 9px; border-radius: 50%; flex: none; background: #9ca3af; }
 .status.green .led { background: #2f9e44; box-shadow: 0 0 0 3px rgba(47, 158, 68, .18); }
@@ -82,7 +82,6 @@ input, textarea, select { font: inherit; color: inherit; -webkit-user-select: te
 .lockbadge:hover { background: var(--accent); color: #fff; }
 .btitle { border: 0; background: none; height: 32px; padding: 0 8px; border-radius: 7px; font-weight: 600; max-width: 170px; min-width: 96px; flex-shrink: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 0 1 auto; }
 .btitle:hover { background: #f3f4f6; }
-.btitle.empty { color: #9ca3af; font-weight: 400; font-style: italic; }
 .ttip { position: fixed; z-index: 50; background: #1f2328; color: #fff; padding: 6px 10px; border-radius: 7px; font-size: 13px; max-width: 420px; pointer-events: none; box-shadow: 0 4px 14px rgba(0,0,0,.18); }
 .title-inp { min-width: 280px; }
 .fig-grid { display: grid; grid-template-columns: repeat(7, 38px); gap: 3px; padding: 2px 6px; }
@@ -185,8 +184,8 @@ kbd { font: 12px ui-monospace, Consolas, monospace; background: #f3f4f6; border:
 .recent { display: flex; flex-direction: column; gap: 2px; border-top: 1px solid var(--line); padding-top: 10px; }
 .linkbtn { border: 0; background: none; text-align: left; padding: 5px 0; color: var(--accent); }
 
-@media (max-width: 1100px) { .tl { max-width: 40vw; } .tbtn .key { display: none; } }
-@media (max-width: 760px) { .tl { max-width: calc(100vw - 200px); } .status { max-width: 120px; } }
+@media (max-width: 1100px) { .tbtn .key { display: none; } }
+@media (max-width: 760px) { .tl { max-width: calc(100vw - 200px); } }
 .keys td:first-child { width: 58%; }
 
 @media (max-width: 600px) { .two { grid-template-columns: 1fr; } }
@@ -397,24 +396,8 @@ kbd { font: 12px ui-monospace, Consolas, monospace; background: #f3f4f6; border:
 /* корзина у строки видна, когда на строку навели или в ней пишут */
 @media (hover: hover) { .grow-row .gdel { opacity: 0; } .grow-row:hover .gdel, .grow-row:focus-within .gdel { opacity: 1; } }
 @media (max-width: 560px) { .gmenu.tpls { grid-template-columns: repeat(2, 1fr); } .gv2 .gfoot { gap: 6px; } .gv2 .gfoot .btn { padding-left: 10px; padding-right: 10px; } }
-/* «Кто вы?» — один раз при первом открытии */
-.role-dialog { width: 380px; text-align: center; }
-.role-dialog .dialog-h { justify-content: center; font-size: 18px; }
-.role-btns { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 6px; }
-.role-btn { display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 20px 10px; border: 1px solid var(--line); border-radius: 14px; background: #fff; font-size: 15px; font-weight: 600; }
-.role-btn:hover { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
-.role-btn .ic, .role-btn .ic svg { width: 30px; height: 30px; }
-.role-pill { display: inline-flex; align-items: center; height: 26px; padding: 0 11px; border-radius: 13px; background: var(--accent-soft); color: var(--accent); font-size: 13px; font-weight: 600; white-space: nowrap; }
-.role-pill.top { margin: 0 6px 0 4px; }
 .start-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
 .start-head h1 { margin: 0; }
-.role-choose { display: flex; align-items: center; gap: 6px; font-size: 14px; }
-.role-pill.click { border: 0; cursor: pointer; font-family: inherit; }
-.role-pill.click:hover { background: var(--accent); color: #fff; }
-.role-btn.on { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
-.role-btn:disabled { opacity: .4; cursor: default; pointer-events: none; }
-.role-note { margin-top: 12px; }
-.role-foot { display: flex; justify-content: center; margin-top: 14px; }
 .fb-dialog { width: min(560px, calc(100vw - 32px)); }
 .fb-x { width: 34px; justify-content: center; padding: 0; font-size: 22px; color: var(--muted, #868e96); }
 .fb-frame { display: block; width: 100%; height: min(560px, calc(100vh - 160px)); border: 0; margin-top: 8px; border-radius: 10px; }
@@ -429,8 +412,9 @@ kbd { font: 12px ui-monospace, Consolas, monospace; background: #f3f4f6; border:
 .sz-colors { display: flex; justify-content: space-between; gap: 6px; margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line, #eceef1); }
 .sz-colors .cbtn { width: 34px; height: 34px; margin: 0; }
 .zoombar .sep { margin: 0 3px; }
-.urbar { padding: 0 4px; gap: 2px; }
-.urbar[hidden] { display: none; }
+.zoombar, .zoombar * { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+.zoombar .tbtn { touch-action: none; }
+.zoombar .ic { pointer-events: none; }
 .bs-dialog { width: min(360px, calc(100vw - 32px)); }
 .bs-list { display: flex; flex-direction: column; gap: 4px; margin-top: 10px; max-height: min(520px, calc(100vh - 200px)); overflow-y: auto; }
 .bs-row { display: flex; align-items: center; gap: 10px; height: 40px; padding: 0 6px 0 4px; border-radius: 9px; background: #f6f7f9; cursor: grab; user-select: none; touch-action: none; transition: transform .12s ease; }
@@ -495,11 +479,6 @@ kbd { font: 12px ui-monospace, Consolas, monospace; background: #f3f4f6; border:
 .undo-btn:hover { background: #dbe4ff; }
 .rec-badge { background: #fff; color: #343a40; box-shadow: 0 8px 24px rgba(15, 23, 42, .16), 0 0 0 1px rgba(15, 23, 42, .06); }
 .boot-msg { position: fixed; inset: 0; display: grid; place-items: center; font-size: 16px; color: #5d6370; background: #fff; }
-/* выбор роли на главной: такие же круглые кнопки, как метка роли после выбора */
-.role-choose { gap: 8px; }
-.role-choose .chip { height: 30px; padding: 0 14px; border-radius: 15px; border: 1.5px solid var(--accent-soft); background: var(--accent-soft); color: var(--accent); font-size: 13.5px; font-weight: 600; font-family: inherit; cursor: pointer; transition: background .15s, color .15s, border-color .15s; }
-.role-choose .chip:hover { background: var(--accent); border-color: var(--accent); color: #fff; }
-.role-choose .chip:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 /* ползунок справа: листать лист. touch-action: none — иначе перо на планшете браузер считает прокруткой страницы
    и обрывает перетаскивание (ползунок «выскакивает» из-под пера) */

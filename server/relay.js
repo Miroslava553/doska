@@ -30,15 +30,19 @@ function attach(server, log = () => {}) {
     const id = seq;
     ws.alive = true;
     const say = (o, m) => { if (o.readyState === 1) try { o.send(JSON.stringify(m)); } catch {} };
-    say(ws, { t: 'hi', id, peers: [...r.keys()] });
+    say(ws, { t: 'hi', id, peers: [...r.keys()], heartbeat: true });
     for (const o of r.values()) say(o, { t: 'join', id });
     r.set(id, ws);
     ws.on('pong', () => { ws.alive = true; });
     ws.on('message', (data, isBinary) => {
       ws.alive = true;
+      if (!isBinary && data.length === 4 && data.toString() === 'ping') { ws.send('pong'); return; }
       if (!isBinary || !Buffer.isBuffer(data) || data.length < 5) return;
       const dst = r.get(data.readUInt32BE(0));
-      if (!dst || dst === ws || dst.readyState !== 1 || dst.bufferedAmount > STUCK) return;
+      if (!dst || dst === ws || dst.readyState !== 1) return;
+      // Rejoining requests the missing document and active ink. Continuing to
+      // silently drop individual chunks would leave holes on a connected board.
+      if (dst.bufferedAmount > STUCK) { dst.terminate(); return; }
       const out = Buffer.from(data); out.writeUInt32BE(id, 0); // получатель видит, от кого
       dst.send(out, { binary: true });
     });

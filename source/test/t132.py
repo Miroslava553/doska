@@ -32,7 +32,7 @@ with sync_playwright() as p:
     ok = wait(A, peers + " === 1 ? true : false") and wait(B, peers + " === 1 ? true : false")
     r('без прямой связи репетитор и ученик соединились через сервер за %.1f с' % (time.time() - t0), ok)
     r('связь идёт через сервер Lodl (%s)' % A.evaluate(via), 'relay' in A.evaluate(via))
-    r('у ученика на значке связи «Подключено»', 'Подключено' in B.locator('.status').inner_text())
+    r('у второго участника зелёный индикатор', B.locator('.status.green').count() == 1 and 'Подключено' in B.locator('.status').get_attribute('aria-label'))
     A.wait_for_timeout(1500)
     A.evaluate(add, ['A1', 100])
     r('рисунок репетитора появился у ученика', wait(B, has('A1')))

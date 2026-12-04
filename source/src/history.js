@@ -81,8 +81,7 @@ const EMPTY = [Infinity, Infinity, -Infinity, -Infinity];
 // deps: room, doc, skipOrigin (загрузка из IndexedDB), whenSynced, currentPage(), addSheet(name, items), secret(item), toast(msg), allowed(), openPro()
 export function versionHistory(deps) {
   const { room, doc } = deps;
-  // ученик не видит в истории ответы, которые закрыты шторкой сейчас или были закрыты когда-либо за время записи
-  // а ещё всё, что хоть раз лежало внутри закрытой шторки: так не видно и недописанных кусков ответа
+  // Закрытый ответ скрыт для всех и в истории, включая промежуточные записи под шторкой.
   let everCovered = new Set(), coveredAreas = new Map();
   const inArea = (it) => {
     const list = coveredAreas.get(it.page); if (!list) return false;
@@ -90,7 +89,7 @@ export function versionHistory(deps) {
     const cx = (b[0] + b[2]) / 2, cy = (b[1] + b[3]) / 2;
     return list.some((q) => cx >= q[0] && cx <= q[2] && cy >= q[1] && cy <= q[3]);
   };
-  const hide = (it) => !!deps.secret?.(it) || (!!deps.student?.() && it.type !== 'shade' && (everCovered.has(it.id) || inArea(it)));
+  const hide = (it) => !!deps.secret?.(it) || (it.type !== 'shade' && (everCovered.has(it.id) || inArea(it)));
   let buf = [], timer = 0, ready = false;
   const flush = async () => {
     clearTimeout(timer); timer = 0;

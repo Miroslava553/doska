@@ -52,7 +52,14 @@ class Link {
       let o; try { o = JSON.parse(d); } catch { return; }
       if (o.t === 'ping') { this.pings = true; this.remoteHidden = !!o.hid; return; }
       if (o.t === 'hello') { this.remote = o; this.hub.emitStatus(); }
-      else if (!this.hub.isPrimary(this)) return;
+      // Indexed ink is safe on every route. Never wait for the first route
+      // when a healthy backup has already delivered the points.
+      const indexed = (o.t === 'live' && Number.isSafeInteger(o.from)) || o.t === 'inkSync' || o.t === 'inkNeed' || (o.t === 'liveEnd' && o.indexed);
+      if (Number.isSafeInteger(o.seq) && o.sender) {
+        const key = o.sender + ':' + o.t;
+        if (o.seq <= (this.hub.latest.get(key) || 0)) return;
+        this.hub.latest.set(key, o.seq);
+      } else if (o.t !== 'hello' && !indexed && !this.hub.isPrimary(this)) return;
       this.hub.onEphemeral(o, this);
       return;
     }
@@ -103,20 +110,33 @@ export class Hub {
   constructor(doc, me) {
     this.doc = doc; this.me = me; this.links = new Set();
     this.listeners = { ephemeral: [], status: [] };
+    this.seq = 0; this.latest = new Map();
     this.peerState = 'off'; this.peerError = '';
     doc.on('update', (u, origin) => {
-      for (const l of this.links) if (l !== origin) l.sendBin(T_UPDATE, u);
+      for (const l of this.links) if (l !== origin && !(origin instanceof Link && l.kind !== 'tab' && l.remote && l.remote.id === origin.remote?.id)) l.sendBin(T_UPDATE, u);
     });
     // Связь «подвисла» (пропал Wi-Fi, уснул ноутбук): канал вроде открыт, но ничего не доходит.
-    // Каждые 2 с шлём «я тут»; молчит дольше 6 с — закрываем канал и сразу переподключаемся.
-    // У собеседника со старой версией (не шлёт «я тут») ничего не закрываем. Вкладка в фоне шлёт реже — ей даём 90 с.
+    // A throttled or sleeping local tab has not been observing the connection.
+    let lastTick = Date.now();
     setInterval(() => this.resync(), 15000);
     setInterval(() => {
       const hid = typeof document !== 'undefined' && document.hidden;
+      const now = Date.now();
+      const resumed = now - lastTick > 5000;
+      lastTick = now;
+      const r = this.relay;
+      if (r?.ws?.readyState === 1 && r.heartbeat) {
+        if (hid || resumed) r.lastAck = now;
+        if (now - r.lastAck > 20000) r.ws.close();
+        else if (now - r.lastCheck >= 5000) { r.ws.send('ping'); r.lastCheck = now; }
+      }
       for (const l of [...this.links]) {
         if (!l.alive || l.kind === 'tab') continue;
         l.sendJSON({ t: 'ping', hid });
-        if (l.pings && Date.now() - l.lastRx > (l.remoteHidden ? 90000 : 6000)) { console.warn('link silent, reconnecting', l.kind); l.close(); }
+        if (resumed) l.lastProbe = now;
+        if (!hid && l.pings && now - Math.max(l.lastRx, l.lastProbe || 0) > (l.remoteHidden ? 90000 : 20000)) {
+          l.close();
+        }
       }
     }, 2000);
     if (typeof window !== 'undefined') {
@@ -129,19 +149,21 @@ export class Hub {
   wake() {
     if (!this.room || this.stopped) return;
     if (this.relay && (!this.relay.ws || this.relay.ws.readyState > 1)) this.connectRelay();
+    if (this.rtcAvailable === false) return;
     if ([...this.links].some((l) => l.alive && l.kind === 'peer')) return;
     clearTimeout(this.retryTimer); this.tryHost();
   }
   on(ev, f) { this.listeners[ev].push(f); }
   onEphemeral(o, link) { for (const f of this.listeners.ephemeral) f(o, link); }
   emitStatus() { for (const f of this.listeners.status) f(this.status()); }
-  helloMsg() { return { t: 'hello', id: this.me.id, name: this.me.name, color: this.me.color, role: this.me.role }; }
+  helloMsg() { return { t: 'hello', id: this.me.id, name: this.me.name, color: this.me.color, indexedInk: true }; }
   // Самопроверка: каждый обменивается «что у меня есть» и получает то, чего не хватает.
   // Если какое-то сообщение потерялось (оборвалась связь посреди передачи), записи всё равно дойдут — сами, без перезахода.
   missing() { const st = this.doc.store; return !!(st.pendingStructs || st.pendingDs); }
   resync(delay = 0) {
-    clearTimeout(this.resyncT);
+    if (this.resyncT) return;
     this.resyncT = setTimeout(() => {
+      this.resyncT = 0;
       const sv = Y.encodeStateVector(this.doc);
       for (const l of this.links) if (l.alive && l.kind !== 'tab') l.sendBin(T_SV, sv);
     }, delay);
@@ -161,7 +183,11 @@ export class Hub {
     const relayOpen = !!(this.relay && this.relay.ws && this.relay.ws.readyState === 1);
     return { peers: [...seen.values()], tabs, peerState: this.peerState, peerError: this.peerError, nostrOpen, nostrTotal, relayOpen, startedAt: this.startedAt || 0, online: !!this.startedAt };
   }
-  broadcast(o) { const s = JSON.stringify(o); for (const l of this.links) if (l.alive) try { l.pipe.send(s); } catch {} }
+  broadcast(o) {
+    const ordered = ['cur', 'pv', 'summon', 'view'].includes(o.t);
+    const s = JSON.stringify(ordered ? { ...o, sender: this.me.id, seq: ++this.seq } : o);
+    for (const l of this.links) if (l.alive) try { l.pipe.send(s); } catch {}
+  }
   addPipe(pipe, kind) {
     const l = new Link(this, pipe, kind);
     this.links.add(l); l.start(); this.emitStatus();
@@ -180,10 +206,14 @@ export class Hub {
   // --- Авто: сервер-«знакомство» PeerJS. Кто первый занял id комнаты — ждёт, второй подключается.
   startPeer(room) {
     this.room = room; this.stopped = false; this.startedAt = Date.now();
-    this.tryHost();
-    this.startNostr(room);
     this.startRelay(room);
     setInterval(() => this.emitStatus(), 3000);
+    // Privacy settings can expose the WebRTC constructor and still deny it.
+    // Check once before starting either direct transport and its retry loop.
+    try { new RTCPeerConnection({ iceServers: [] }).close(); this.rtcAvailable = true; }
+    catch { this.rtcAvailable = false; this.setPeer('off'); return; }
+    this.startNostr(room);
+    this.tryHost();
   }
   // --- Через наш сервер (lodl.ru). Работает всегда, когда открывается сам сайт: обычный защищённый канал к серверу в Москве,
   // без чужих служб. Сервер пересылает куски между участниками доски. Всё зашифровано ключом из ссылки на доску
@@ -203,28 +233,45 @@ export class Hub {
     const R = this.relay;
     if (!R || this.stopped) return;
     clearTimeout(R.timer);
-    if (R.ws && R.ws.readyState <= 1) return;
+    if (R.ws) return;
     let ws;
     try { ws = new WebSocket(location.origin.replace(/^http/, 'ws') + '/api/relay?room=' + R.hex); } catch { this.retryRelay(); return; }
     ws.binaryType = 'arraybuffer';
     R.ws = ws;
+    R.heartbeat = false;
+    const opening = setTimeout(() => { if (ws.readyState === 0) ws.close(); }, 12000);
     const enc = new TextEncoder(), dec = new TextDecoder();
     const inChain = new Map(); // расшифровка асинхронная — держим порядок кусков от каждого участника
     const drop = (pid) => { const pp = R.pipes.get(pid); R.pipes.delete(pid); inChain.delete(pid); pp?.onclose?.(); };
     const open = (pid) => {
       const old = R.pipes.get(pid); if (old && old.link?.alive) return old;
-      let chain = Promise.resolve();
-      const pipe = {
-        send: (d) => {
-          chain = chain.then(async () => {
-            if (ws.readyState !== 1) return;
+      const live = [], bulk = [];
+      let sending = false;
+      async function drain() {
+        if (sending) return;
+        sending = true;
+        let burst = 0;
+        try {
+          while ((live.length || bulk.length) && ws.readyState === 1 && R.pipes.get(pid) === pipe) {
+            if (ws.bufferedAmount > 64 * 1024) { await new Promise(resolve => setTimeout(resolve, 12)); continue; }
+            // Let the pen through when syncing images, but keep the document progressing.
+            const interactive = live.length && (!bulk.length || burst < 8);
+            const d = (interactive ? live : bulk).shift();
+            burst = interactive ? burst + 1 : 0;
             const body = typeof d === 'string' ? concat(Uint8Array.of(0), enc.encode(d)) : concat(Uint8Array.of(1), d instanceof Uint8Array ? d : new Uint8Array(d));
             const iv = crypto.getRandomValues(new Uint8Array(12));
             const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, R.key, body));
             const out = new Uint8Array(16 + ct.length);
             new DataView(out.buffer).setUint32(0, pid); out.set(iv, 4); out.set(ct, 16);
-            if (ws.readyState === 1) ws.send(out);
-          }).catch(() => {});
+            if (ws.readyState === 1 && R.pipes.get(pid) === pipe) ws.send(out);
+          }
+        } catch { if (ws.readyState === 1) ws.close(); }
+        finally { sending = false; }
+      }
+      const pipe = {
+        send: (d) => {
+          (typeof d === 'string' ? live : bulk).push(d);
+          void drain();
         },
         close: () => { if (R.pipes.get(pid) === pipe) R.pipes.delete(pid); },
         onmessage: null, onclose: null,
@@ -233,11 +280,14 @@ export class Hub {
       pipe.link = this.addPipe(pipe, 'relay');
       return pipe;
     };
-    ws.onopen = () => { R.tries = 0; this.emitStatus(); };
+    ws.onopen = () => { clearTimeout(opening); R.tries = 0; this.emitStatus(); };
     ws.onmessage = (e) => {
+      if (R.ws !== ws) return;
+      R.lastAck = Date.now();
       if (typeof e.data === 'string') {
+        if (e.data === 'pong') return;
         let m; try { m = JSON.parse(e.data); } catch { return; }
-        if (m.t === 'hi') { R.me = m.id; for (const pid of m.peers || []) open(pid); }
+        if (m.t === 'hi') { R.me = m.id; R.heartbeat = !!m.heartbeat; R.lastCheck = Date.now(); for (const pid of m.peers || []) open(pid); }
         else if (m.t === 'join') open(m.id);
         else if (m.t === 'leave') drop(m.id);
         return;
@@ -245,9 +295,11 @@ export class Hub {
       const u8 = new Uint8Array(e.data);
       if (u8.length < 17) return;
       const from = new DataView(u8.buffer).getUint32(0);
+      const source = R.pipes.get(from);
       const prev = inChain.get(from) || Promise.resolve();
       const next = prev.then(async () => {
         const plain = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: u8.subarray(4, 16) }, R.key, u8.subarray(16)));
+        if (R.ws !== ws || ws.readyState !== 1 || (source && !R.pipes.has(from))) return;
         let pipe = R.pipes.get(from);
         if (!pipe || !pipe.link?.alive) pipe = open(from); // канал закрыли из-за тишины, а участник снова на связи
         pipe.onmessage?.(plain[0] === 0 ? dec.decode(plain.subarray(1)) : plain.slice(1));
@@ -255,7 +307,9 @@ export class Hub {
       inChain.set(from, next);
     };
     ws.onclose = () => {
+      clearTimeout(opening);
       if (R.ws !== ws) return;
+      R.ws = null;
       for (const pid of [...R.pipes.keys()]) drop(pid);
       this.emitStatus();
       this.retryRelay();
@@ -310,7 +364,7 @@ export class Hub {
     if (pc) pc.addEventListener('iceconnectionstatechange', () => {
       clearTimeout(dcT);
       if (['failed', 'closed'].includes(pc.iceConnectionState)) pipe.onclose?.();
-      else if (pc.iceConnectionState === 'disconnected') dcT = setTimeout(() => { if (pc.iceConnectionState === 'disconnected') { try { conn.close(); } catch {} pipe.onclose?.(); } }, 4000);
+      else if (pc.iceConnectionState === 'disconnected') dcT = setTimeout(() => { if (pc.iceConnectionState === 'disconnected') { try { conn.close(); } catch {} pipe.onclose?.(); } }, 20000);
     });
     if (conn.dataChannel) conn.dataChannel.binaryType = 'arraybuffer';
     return pipe;
@@ -319,7 +373,8 @@ export class Hub {
     if (this.stopped) return;
     this.peer?.destroy();
     this.setPeer('connecting');
-    const peer = new Peer(this.hostId(), this.peerOpts());
+    let peer;
+    try { peer = new Peer(this.hostId(), this.peerOpts()); } catch (e) { this.setPeer('error', 'Прямая связь недоступна'); return; }
     this.peer = peer;
     clearTimeout(this.openTimer);
     this.openTimer = setTimeout(() => {
