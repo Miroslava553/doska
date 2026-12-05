@@ -9,6 +9,7 @@ import {
 } from './render.js';
 import { SOLID_KINDS, prepared, reproject, moveVertex, viewOf, solidHandles, solidEdges, regularSolid } from './solid.js';
 import { insertInk } from './live-ink.js';
+import { enablePenScrolling } from './pen-scroll.js';
 import { StrokeBuilder, oneEuro } from './pen.js';
 import { penCursor, eraserCursor, rotateCursor, selectCursor, resizeCursor, moveCursor, vertexCursor } from './cursors.js';
 import { ICONS } from './icons.js';
@@ -275,6 +276,7 @@ function feedbackDialog(kind = 'idea') {
   document.body.append(m); setTimeout(() => ta.focus(), 30);
 }
 let room = roomFromHash();
+enablePenScrolling();
 const standaloneDemo = document.documentElement.hasAttribute('data-board-demo');
 if (!room && !location.hash && (standaloneDemo || (SERVER && !location.search))) {
   room = newRoomCode();
@@ -1392,7 +1394,11 @@ function startBoard(room) {
   }
   function scrollActiveTab() {
     const t = pagesBox.querySelector('.page.on');
-    if (t) t.scrollIntoView({ inline: 'nearest', block: 'nearest', behavior: 'smooth' });
+    if (!t) return;
+    const r = t.getBoundingClientRect(), box = pagesBox.getBoundingClientRect();
+    const dx = r.left < box.left ? r.left - box.left : Math.max(0, r.right - box.right);
+    const dy = r.top < box.top ? r.top - box.top : Math.max(0, r.bottom - box.bottom);
+    pagesBox.scrollBy({ left: dx, top: dy, behavior: 'instant' });
   }
   function ensureFirstPage() {
     if (yPages.size === 0) doc.transact(() => { const m = new Y.Map(); m.set('name', 'Лист 1'); m.set('order', 1); yPages.set('p1', m); }, NOUNDO);
@@ -3949,27 +3955,27 @@ function startBoard(room) {
     const [wx, wy] = toWorld(sx, sy);
     const hit = boardOnly ? null : topHit(wx, wy, 7, true);
     const row = (ic, label, f, cls = '', hint) => el('button', { class: 'mi ' + cls, onclick: () => { closePopovers(); f(); } }, el('span', { class: 'mi-l' }, el('span', { class: 'ic', html: actIcon(ic) }), label), hint ? el('span', { class: 'hint' }, hint) : null);
-    const insertRows = [
-      row('image', 'Вставить изображение…', () => pickFile([wx, wy], 'image/*')),
-      row('pdf', 'Вставить PDF…', () => pickFile([wx, wy], 'application/pdf,.pdf')),
-    ];
+    const quickTools = row('pen', 'Быстрые инструменты', () => radialMenu(sx, sy));
+    const insertFile = row('image', 'Вставить изображение или PDF…', () => pickFile([wx, wy]));
     if (hit) {
       if (!S.sel.has(hit.id)) S.sel = new Set([hit.id]);
       if (S.tool !== 'select') setTool('select', { noToggle: true });
       invalidate();
       const its = [...S.sel].map((id) => items.get(id)).filter(Boolean);
-      popoverAt(sx + 4, sy + 4, [el('div', { class: 'mh' }, its.length === 1 ? itemName(its[0]) : `Выделено: ${its.length}`), ...insertRows, ...selectionActions(its).map((a) => row(a.ic, a.label, a.f, a.cls))]);
+      const actions = [insertFile, ...selectionActions(its).map((a) => row(a.ic, a.label, a.f, a.cls))];
+      actions.splice(Math.floor(actions.length / 2), 0, quickTools);
+      popoverAt(sx, sy, [el('div', { class: 'mh' }, its.length === 1 ? itemName(its[0]) : `Выделено: ${its.length}`), ...actions], quickTools);
     } else {
-      popoverAt(sx + 4, sy + 4, [
+      popoverAt(sx, sy, [
         el('div', { class: 'mh' }, 'Доска'),
-        ...insertRows,
         row('select', 'Выделить всё на листе', () => { setTool('select', { noToggle: true }); S.sel = new Set(pageItems().filter((i) => !i.locked && !hiddenByShade(i)).map((i) => i.id)); invalidate(); }, '', 'Ctrl+A'),
+        insertFile,
         row('tex', 'Формулу сюда', () => openTexEditor(null, wx, wy), '', 'F'),
+        quickTools,
         row('graph', 'График сюда', () => openGraphEditor(null, wx, wy), '', 'G'),
         row('full', 'Показать всё', fitContent, '', 'Shift+1'),
         row('plus', 'Новый лист', () => addPage(), '', 'Shift+N'),
-        row('pen', 'Быстрые инструменты', () => radialMenu(sx, sy)),
-      ]);
+      ], quickTools);
     }
   }
   function deleteSelection() { if (!S.sel.size) return; act(() => { for (const id of S.sel) yItems.delete(id); }); S.sel.clear(); invalidate(); }
@@ -4289,7 +4295,7 @@ function startBoard(room) {
     await insertFiles(files, at);
   });
   document.body.append(fileIn);
-  function pickFile(at, accept = 'image/*,application/pdf,.pdf') { pickAt = at; fileIn.accept = accept; fileIn.click(); }
+  function pickFile(at) { pickAt = at; fileIn.click(); }
   let insertBatch = false;
   async function insertFiles(files, at) {
     S.sel = new Set(); insertBatch = true;
@@ -4486,12 +4492,39 @@ function startBoard(room) {
   const icon = (name) => { const s = el('span', { class: 'ic', html: ICONS[name] || '' }); return s; };
   const popovers = new Set();
   function closePopovers() { for (const p of popovers) p.remove(); popovers.clear(); if (S.justDrawn) invalidate(false); }
-  function popoverAt(x, y, content) {
+  function popoverAt(x, y, content, anchorRow = null) {
     closePopovers();
     const p = el('div', { class: 'panel pop' }, content);
     document.body.append(p); popovers.add(p);
+    // Keep the clickable row reachable even inside the usual outer margin.
+    const edgeX = anchorRow && Math.min(x, W - x) < 16;
+    const edgeY = anchorRow && Math.min(y, H - y) < 16;
+    if (edgeX) p.style.paddingInline = '0';
+    if (edgeY) p.style.paddingBlock = '0';
+    const marginX = edgeX ? 0 : 8, marginY = edgeY ? 0 : 8;
     const pr = p.getBoundingClientRect();
-    p.style.left = clamp(x, 8, W - pr.width - 8) + 'px'; p.style.top = clamp(y, 8, H - pr.height - 8) + 'px';
+    p.style.left = clamp(anchorRow ? x - pr.width / 2 : x, marginX, W - pr.width - marginX) + 'px';
+    p.style.top = clamp(y, marginY, H - pr.height - marginY) + 'px';
+    if (anchorRow) {
+      const placeRow = () => {
+        const row = anchorRow.getBoundingClientRect();
+        const offset = row.top - p.getBoundingClientRect().top + row.height / 2;
+        p.style.top = clamp(y - offset, marginY, H - pr.height - marginY) + 'px';
+        p.scrollTop += anchorRow.getBoundingClientRect().top + row.height / 2 - y;
+      };
+      placeRow();
+      const row = anchorRow.getBoundingClientRect();
+      if (y < row.top || y >= row.bottom) {
+        // At a screen edge, put the shortcut in the nearest reachable slot.
+        const others = [...p.querySelectorAll('.mi')].filter(b => b !== anchorRow);
+        const slot = others.find(b => b.getBoundingClientRect().bottom > y);
+        if (y < others[0].getBoundingClientRect().top) p.prepend(anchorRow);
+        else if (slot && y < row.top) slot.before(anchorRow);
+        else if (slot) slot.after(anchorRow);
+        else p.append(anchorRow);
+        placeRow();
+      }
+    }
     p.addEventListener('pointerdown', (e) => e.stopPropagation());
     p.addEventListener('contextmenu', (e) => e.preventDefault());
     setTimeout(() => document.addEventListener('pointerdown', function h(e) { if (!p.contains(e.target)) { p.remove(); popovers.delete(p); document.removeEventListener('pointerdown', h, true); } }, true), 0);
@@ -4605,6 +4638,9 @@ function startBoard(room) {
   function stopAim() { if (!aim) return; document.removeEventListener('pointermove', aim.mv, true); clearTimeout(aim.t); aim = null; }
   function scheduleGroupClose(e) {
     const gp = groupPop; if (!gp) return;
+    // A pen may leave hover range between the button and the open list.
+    // Tapping outside still dismisses it through the popover handler.
+    if (e?.pointerType === 'pen' || e?.pointerType === 'touch') return;
     const to = e && e.relatedTarget;
     if (to && to.nodeType === 1 && (gp.el.contains(to) || gp.bridge.contains(to) || to.closest(`[data-grp="${gp.gname}"]`))) return;
     stopAim();
@@ -4788,6 +4824,7 @@ function startBoard(room) {
 
   const menuBtn = el('button', { class: 'tbtn', title: 'Меню', onclick: () => openMenu(menuBtn) }, icon('menu'));
   const pagesBox = el('div', { class: 'pages' });
+  new ResizeObserver(scrollActiveTab).observe(pagesBox);
   const titleBtn = el('button', { class: 'btitle', onclick: () => editTitle() });
   const menuTitle = el('span');
   const titleAction = el('button', { class: 'mi board-title-action', onclick: () => editTitle(menuBtn) }, menuTitle, icon('pen'));
@@ -4895,7 +4932,7 @@ function startBoard(room) {
             onclick: () => { if (off) hidden.delete(b); else { if (ord.filter((x) => x !== '|' && !hidden.has(x)).length <= 1) return; hidden.add(b); } apply(); paint(); } },
             el('span', { class: 'ic', html: ICONS.eye })));
         row.addEventListener('pointerdown', (e) => {
-          if (e.target.closest('.bs-eye')) return;
+          if (e.target.closest('.bs-eye') || (e.pointerType === 'pen' && !e.target.closest('.bs-grip'))) return;
           e.preventDefault(); row.setPointerCapture(e.pointerId);
           const rows = [...list.children], h = row.getBoundingClientRect().height + 4, y0 = e.clientY;
           let at = i; row.classList.add('drag');
@@ -5123,14 +5160,17 @@ function startBoard(room) {
     const rightEdge = topRight.getBoundingClientRect().left - 8;
     const leftBudget = rightEdge - topLeft.offsetLeft;
     // Many sheets scroll inside the left panel instead of consuming the tool strip.
-    const sheetPanelBudget = Math.max(310 * prefs.panelScale / 100, W / 3);
+    const sheetPanelBudget = Math.min(480, Math.max(268 * prefs.panelScale / 100, (W - 1440) / 2 + 268));
+    topLeft.classList.toggle('compact-title', pos === 'top' && !sideColumns && sheetPanelBudget < 380);
     topLeft.style.maxWidth = Math.max(0, pos === 'top' && !sideColumns ? Math.min(leftBudget, sheetPanelBudget) : leftBudget) + 'px';
     const belowHeader = Math.ceil(Math.max(topLeft.getBoundingClientRect().bottom, topRight.getBoundingClientRect().bottom)) + 8;
     let bottomUsed = 0;
     if (pos === 'top') {
       toolbar.style.maxHeight = '';
-      const start = topLeft.getBoundingClientRect().right + 8;
-      toolbar.style.width = Math.max(0, rightEdge - start) + 'px';
+      // Reserve identical margins on both sides. Sheet names and counts can
+      // change inside the left margin without shifting the individual tools.
+      const start = Math.max(W - rightEdge, topLeft.offsetLeft + (sideColumns ? topLeft.offsetWidth : sheetPanelBudget) + 8);
+      toolbar.style.width = Math.max(0, W - 2 * start) + 'px';
       toolbar.classList.remove('fold-colors');
       toolbar.classList.toggle('fold-colors', toolbar.scrollWidth > toolbar.clientWidth + 1);
       toolbar.style.left = start + 'px';
@@ -5145,9 +5185,8 @@ function startBoard(room) {
       toasts.style.top = '62px';
     } else {
       toolbar.style.maxHeight = '';
-      // Панель стоит посередине между соседними плашками, на равных расстояниях от их краёв.
-      const tw = toolbar.offsetWidth, available = W - 10 - zoomBar.offsetWidth;
-      toolbar.style.left = Math.max(10, Math.round(((available >= tw + 20 ? available : W) - tw) / 2)) + 'px';
+      // При пересечении с масштабом поднимается масштаб, а не сдвигаются инструменты.
+      toolbar.style.left = Math.round((W - toolbar.offsetWidth) / 2) + 'px';
       toolbar.style.top = H - toolbar.offsetHeight - BAR_LIFT + 'px';
       toasts.style.top = belowHeader + 'px';
       bottomUsed = toolbar.offsetHeight + BAR_LIFT;

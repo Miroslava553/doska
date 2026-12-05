@@ -174,7 +174,7 @@ export function materialsPanel(deps) {
           ghost.classList.toggle('out', !tg.inPanel);
         }
       };
-      const cleanup = () => { clearTimeout(holdT); window.removeEventListener('pointermove', mv, true); window.removeEventListener('pointerup', up, true); window.removeEventListener('pointercancel', cancel, true); };
+      const cleanup = () => { clearTimeout(holdT); t.removeEventListener('penscrollstart', cancel); window.removeEventListener('pointermove', mv, true); window.removeEventListener('pointerup', up, true); window.removeEventListener('pointercancel', cancel, true); };
       const cancel = () => { cleanup(); ghost?.remove(); panel.classList.remove('dragging'); };
       const up = async (ev) => {
         const wasHold = holdT === 0 && !ghost; cleanup();
@@ -186,6 +186,7 @@ export function materialsPanel(deps) {
         if (tg.inPanel) return;
         insert(f, deps.toWorld(ev.clientX, ev.clientY));
       };
+      t.addEventListener('penscrollstart', cancel);
       window.addEventListener('pointermove', mv, true); window.addEventListener('pointerup', up, true); window.addEventListener('pointercancel', cancel, true);
     });
   }
@@ -194,9 +195,9 @@ export function materialsPanel(deps) {
       if (e.pointerType === 'mouse') return;
       const x0 = e.clientX, y0 = e.clientY;
       const tm = setTimeout(() => { done(); f(x0, y0); }, 550);
-      const done = () => { clearTimeout(tm); t.removeEventListener('pointerup', done); t.removeEventListener('pointermove', mv); };
+      const done = () => { clearTimeout(tm); t.removeEventListener('penscrollstart', done); t.removeEventListener('pointerup', done); t.removeEventListener('pointermove', mv); };
       const mv = (ev) => { if (Math.hypot(ev.clientX - x0, ev.clientY - y0) > 8) done(); };
-      t.addEventListener('pointerup', done); t.addEventListener('pointermove', mv);
+      t.addEventListener('penscrollstart', done); t.addEventListener('pointerup', done); t.addEventListener('pointermove', mv);
     });
   }
   async function insert(f, at) {

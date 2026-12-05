@@ -197,9 +197,10 @@ try {
   await a.send('Page.setInterceptFileChooserDialog',{enabled:true});
   const png=await a.ev("(()=>{const c=document.createElement('canvas');c.width=64;c.height=48;const cx=c.getContext('2d');cx.fillRect(0,0,64,48);return c.toDataURL().split(',')[1]})()");
   const pdf=(await a.send('Page.printToPDF',{pageRanges:'1'})).data;
-  for (const [label,filter,filename,data,x,y] of [
-    ['Вставить изображение…','image/*','board.png',png,735,580],
-    ['Вставить PDF…','application/pdf,.pdf','lesson.pdf',pdf,755,600]
+  const label='Вставить изображение или PDF…', filter='image/*,application/pdf,.pdf';
+  for (const [filename,data,x,y] of [
+    ['board.png',png,485,415],
+    ['lesson.pdf',pdf,505,435]
   ]) {
     const world=await a.ev(`d.toWorld(${x},${y})`);
     const before=await a.ev("d.items.size");
@@ -208,6 +209,9 @@ try {
     }
     const button=await a.ev(`[...document.querySelectorAll('.pop .mi')].find(e=>e.textContent===${JSON.stringify(label)})?.getBoundingClientRect().toJSON()`);
     assert.ok(button,label);
+    assert.equal(await a.ev(`document.elementFromPoint(${x},${y}).closest('button')?.textContent`),'Быстрые инструменты');
+    const menu=await a.ev("document.querySelector('.pop').getBoundingClientRect().toJSON()");
+    assert.ok(Math.abs(menu.left-Math.max(8,Math.min(x-menu.width/2,1000-menu.width-8)))<1);
     await a.mouse('mousePressed',button.x+20,button.y+button.height/2);
     await a.mouse('mouseReleased',button.x+20,button.y+button.height/2,0);
     const selector='input[type=file][accept="'+filter+'"]';
@@ -218,7 +222,7 @@ try {
     await fs.writeFile(file,Buffer.from(data,'base64'));
     await a.send('DOM.setFileInputFiles',{nodeId,files:[file]});
     await until(async()=>await a.ev('d.items.size')===before+1,filename+' inserted');
-    await until(()=>b.ev(`[...d.items.values()].some(i=>i.type==='image' && Math.abs(i.x-${world[0]})<0.01 && Math.abs(i.y-${world[1]})<0.01)`),filename+' at click position on peer');
+    await until(()=>b.ev(`[...d.items.values()].some(i=>i.type==='image' && Math.abs(i.x-(${world[0]}))<0.01 && Math.abs(i.y-(${world[1]}))<0.01)`),filename+' at click position on peer');
   }
   await a.send('Emulation.setDeviceMetricsOverride',{width:1920,height:840,deviceScaleFactor:1,mobile:false});
   await until(()=>a.ev("Math.abs(document.querySelector('.toolbar').getBoundingClientRect().top-document.querySelector('.tl').offsetTop)<1"),'single header row');
@@ -230,6 +234,7 @@ try {
     const l = left.getBoundingClientRect(), m = middle.getBoundingClientRect(), r = right.getBoundingClientRect();
     return { left: getComputedStyle(left).flexDirection, right: getComputedStyle(right).flexDirection,
       sameRow: m.top === l.top && m.top === r.top, separate: l.right + 7 <= m.left && m.right + 7 <= r.left,
+      centered: Math.abs(m.left+m.width/2-innerWidth/2)<1,
       width: m.width, height: m.height, railWidth: l.width, railHeight: l.height, overflow: middle.scrollWidth - middle.clientWidth,
       fullPalette: Array.from(middle.querySelectorAll('.colors button')).filter(e => {
         const c = e.getBoundingClientRect(); return c.width > 0 && c.left >= m.left && c.right <= m.right;
@@ -245,7 +250,7 @@ try {
       const state=await header();
       const direction=scale>=105 || width<=720?'column':'row';
       assert.equal(state.left,direction,JSON.stringify({width,scale,state})); assert.equal(state.right,direction);
-      assert.ok(state.sameRow && state.separate && state.width>=88 && state.smallestTool>=44, JSON.stringify({width,scale,state}));
+      assert.ok(state.centered && state.sameRow && state.separate && state.width>=88 && state.smallestTool>=44, JSON.stringify({width,scale,state}));
       if(width>=1440) assert.ok(state.overflow<=1 && state.fullPalette===8, JSON.stringify({width,scale,state}));
       assert.ok(state.fullPalette===0 || state.fullPalette===8, JSON.stringify({width,scale,state}));
       assert.ok(state.height<=86,JSON.stringify({width,scale,state}));
@@ -260,7 +265,7 @@ try {
     for (const scale of [95,100,105,175]) {
       await a.ev(`{const s=document.querySelector('#panel-size'); s.value=${scale};s.dispatchEvent(new Event('input'))}`);
       const state=await header();
-      assert.ok(state.sameRow && state.separate,JSON.stringify({width,scale,state}));
+      assert.ok(state.centered && state.sameRow && state.separate,JSON.stringify({width,scale,state}));
       const sheet=await a.ev("(()=>{const e=document.querySelector('.pages'), a=e.querySelector('.on'); return {strip:e.clientWidth, tab:a.offsetWidth, count:e.childElementCount}})()");
       assert.ok(sheet.strip>=Math.min(sheet.tab,44) && sheet.count>=12,JSON.stringify({width,scale,sheet}));
     }
@@ -276,6 +281,60 @@ try {
   await a.mouse('mousePressed',lastColour.x+lastColour.width/2,lastColour.y+lastColour.height/2);
   await a.mouse('mouseReleased',lastColour.x+lastColour.width/2,lastColour.y+lastColour.height/2,0);
   assert.equal(await a.ev("document.querySelector('.toolbar .swatch').style.getPropertyValue('--c')"),'#ffffff');
+  // Use browser pen events (including capture and compatibility clicks), not
+  // dispatched DOM events. A flick must scroll after lift without selecting.
+  await a.send('Emulation.setDeviceMetricsOverride',{width:1920,height:840,deviceScaleFactor:1,mobile:false});
+  await until(()=>a.ev("document.querySelector('#cv-over').width===1920"),'pen test viewport');
+  async function setPanelScale(scale) {
+    await a.ev(`{document.querySelector('.tl button').click();const s=document.querySelector('#panel-size');s.value=${scale};s.dispatchEvent(new Event('input'))}`);
+    await a.send('Input.dispatchKeyEvent',{type:'keyDown',key:'Escape',code:'Escape'});
+    await a.send('Input.dispatchKeyEvent',{type:'keyUp',key:'Escape',code:'Escape'});
+  }
+  async function flick(selector, horizontal) {
+    const prop=horizontal?'scrollLeft':'scrollTop';
+    const rect=await a.ev(`(()=>{const e=document.querySelector('${selector}');e.${prop}=0;return e.getBoundingClientRect().toJSON()})()`);
+    const x=rect.x+rect.width*(horizontal ? .78 : .4), y=rect.y+rect.height*(horizontal ? .5 : .8);
+    await a.pen('mousePressed',x,y);
+    for(let n=1;n<=4;n++) {
+      await sleep(12);
+      await a.pen('mouseMoved',x-(horizontal?n*10:0),y-(horizontal?0:n*10));
+    }
+    const atLift=await a.ev(`document.querySelector('${selector}').${prop}`);
+    assert.ok(atLift>12,selector+' pen moved the list');
+    await a.pen('mouseReleased',x-(horizontal?40:0),y-(horizontal?0:40));
+    await until(()=>a.ev(`document.querySelector('${selector}')?.${prop}>${atLift+2}`),selector+' momentum');
+  }
+  const activeSheet=await a.ev('d.S.page');
+  await setPanelScale(100);
+  await flick('.pages',true);
+  assert.equal(await a.ev('d.S.page'),activeSheet);
+  await setPanelScale(105);
+  await flick('.pages',false);
+  assert.equal(await a.ev('d.S.page'),activeSheet);
+  await a.ev("document.querySelector('.toolbar [data-grp=shapes]').click()");
+  const shape=await a.ev('d.S.tool');
+  await flick('.fig-scroll',false);
+  assert.equal(await a.ev('d.S.tool'),shape);
+  const target=await a.ev("(()=>{const s=document.querySelector('.fig-scroll'),r=s.getBoundingClientRect();return [...s.querySelectorAll('button')].map(b=>b.getBoundingClientRect()).find(b=>b.top>=r.top && b.bottom<=r.bottom).toJSON()})()");
+  await a.pen('mousePressed',target.x+target.width/2,target.y+target.height/2);
+  await a.pen('mouseReleased',target.x+target.width/2,target.y+target.height/2);
+  await until(()=>a.ev("!document.querySelector('.fig-scroll')"),'tap a figure after a flick');
+  await a.send('Emulation.setDeviceMetricsOverride',{width:920,height:420,deviceScaleFactor:1,mobile:false});
+  await until(()=>a.ev("document.querySelector('#cv-over').height===420"),'short viewport');
+  await a.ev("document.querySelector('.tl button').click()");
+  await flick('.pop',false);
+  assert.ok(await a.ev("!!document.querySelector('#panel-size')"),'flick kept menu open');
+  await a.send('Input.dispatchKeyEvent',{type:'keyDown',key:'Escape',code:'Escape'});
+  await a.send('Input.dispatchKeyEvent',{type:'keyUp',key:'Escape',code:'Escape'});
+  for (const [type,buttons] of [['mousePressed',2],['mouseReleased',0]]) {
+    await a.send('Input.dispatchMouseEvent',{type,button:'right',buttons,x:12,y:402,clickCount:1});
+  }
+  const edgeMenu=await a.ev("document.querySelector('.pop').getBoundingClientRect().toJSON()");
+  assert.ok(edgeMenu.left>=0 && edgeMenu.top>=0 && edgeMenu.bottom<=420,'menu inside screen near corner');
+  assert.equal(await a.ev("document.elementFromPoint(12,402).closest('button')?.textContent"),'Быстрые инструменты');
+  await a.mouse('mousePressed',12,402);
+  await a.mouse('mouseReleased',12,402,0);
+  await until(()=>a.ev("!!document.querySelector('.radial')"),'quick tools open without moving the mouse');
   assert.deepEqual(errors,[]);
   console.log({directMs,backupMs,recoveryMs,stylusMs:Date.now()-start,committed:9,bulkBytes:1500000,chromeErrors:errors.length});
 } finally {
