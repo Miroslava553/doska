@@ -87,9 +87,9 @@ try {
   await a.ev("mc.pc.close()");
   await until(async()=>!await via(a,'manual') && !await via(b,'manual'),'direct route closed');
   await a.mouse('mouseMoved',290,540,0);
-  await until(()=>b.pixel(290,540),'remote cursor over the relay');
   await a.mouse('mousePressed',260,365);await a.mouse('mouseMoved',355,365,1,8);
   await until(()=>b.pixel(315,365),'Shift preview before lift');
+  assert.equal(await b.pixel(290,540),false,'ordinary cursor stays hidden while remote ink arrives');
   await a.mouse('mouseMoved',260,250,1,8);
   await until(async()=>await b.pixel(260,300) && !await b.pixel(315,365),'Shift replacement');
   await a.mouse('mouseReleased',260,250,0);
@@ -167,7 +167,13 @@ try {
   await b.send('Input.dispatchMouseEvent',{type:'mouseWheel',x:500,y:360,deltaY:-90,deltaX:0,modifiers:2});
   const point=await a.ev('d.toWorld(600,380)');
   const remote=await b.ev('d.toScreen('+point.join(',')+').map(Math.round)');
-  const laserAt=(p,x,y)=>p.ev(`(()=>{const rgba=document.querySelector('#cv-over').getContext('2d').getImageData(${x},${y},1,1).data;return rgba[0]>210 && rgba[1]<75 && rgba[2]<100 && rgba[3]>220})()`);
+  const laserAt=(p,x,y)=>p.ev(`(()=>{
+    const ctx=document.querySelector('#cv-over').getContext('2d');
+    const tip=ctx.getImageData(${x}-2,${y}-1,4,4).data;
+    const grip=ctx.getImageData(${x}+7,${y}-11,5,5).data;
+    return tip.some((r,i)=>i%4===0 && r>210 && tip[i+1]<75 && tip[i+2]<100 && tip[i+3]>220)
+      && grip.some((r,i)=>i%4===0 && r<70 && grip[i+1]<80 && grip[i+2]<100 && grip[i+3]>220);
+  })()`);
   const itemCount=await b.ev('d.items.size');
   await a.mouse('mouseMoved',600,380,0);
   await until(async()=>await laserAt(a,600,380)&&await laserAt(b,...remote),'pointer on both screens');
@@ -177,6 +183,14 @@ try {
   const second=await a.ev('d.toWorld(625,395)');
   const tip=await b.ev('d.toScreen('+second.join(',')+').map(Math.round)');
   await until(async()=>await laserAt(b,...tip)&&!await laserAt(b,...remote),'pointer follows without drawing');
+  const middleWorld=await a.ev('d.toWorld(600,395)');
+  const middleRemote=await b.ev('d.toScreen('+middleWorld.join(',')+').map(Math.round)');
+  await a.mouse('mousePressed',575,395);
+  await a.mouse('mouseMoved',625,395);
+  await a.mouse('mouseReleased',625,395,0);
+  await until(async()=>await a.pixel(600,395) && await b.pixel(...middleRemote),'glowing trail on both boards');
+  await until(async()=>!await a.pixel(600,395) && !await b.pixel(...middleRemote),'trail fades on both boards');
+  assert.ok(await laserAt(b,...tip),'pointer remains after release');
   await a.ev("document.querySelector('[aria-label=\"Указка\"]').click()");
   await until(async()=>!await laserAt(b,...tip),'pointer toggled off');
   assert.equal(await a.ev('d.S.tool'),'pen');
@@ -304,11 +318,30 @@ try {
     await a.pen('mouseReleased',x-(horizontal?40:0),y-(horizontal?0:40));
     await until(()=>a.ev(`document.querySelector('${selector}')?.${prop}>${atLift+2}`),selector+' momentum');
   }
-  const activeSheet=await a.ev('d.S.page');
   await setPanelScale(100);
+  const strip=await a.ev("(()=>{const s=document.querySelector('.pages');s.scrollLeft=0;return s.getBoundingClientRect().toJSON()})()");
+  await a.send('Input.dispatchMouseEvent',{type:'mouseWheel',x:strip.x+strip.width/2,y:strip.y+strip.height/2,deltaX:0,deltaY:120});
+  await until(()=>a.ev("document.querySelector('.pages').scrollLeft>0"),'scroll sheet tabs with mouse wheel');
+  async function checkPageArrows(prop) {
+    const active=await a.ev('d.S.page');
+    await a.ev("new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))");
+    await a.ev(`document.querySelector('.pages').scrollTo({left:0,top:0,behavior:'instant'})`);
+    await until(()=>a.ev("!document.querySelector('.page-arrow.next').disabled"),'forward arrow available');
+    const target=await a.ev(`(()=>{const e=document.querySelector('.pages');return '${prop}'==='scrollTop'
+      ? Math.min(e.clientHeight,e.scrollHeight-e.clientHeight) : Math.min(e.clientWidth,e.scrollWidth-e.clientWidth)})()`);
+    assert.ok(target>4);
+    await a.ev("document.querySelector('.page-arrow.next').click()");
+    await until(()=>a.ev(`document.querySelector('.pages').${prop}>=${target}-1`),'forward scroll '+prop);
+    await a.ev("document.querySelector('.page-arrow.prev').click()");
+    await until(()=>a.ev(`document.querySelector('.pages').${prop}<=1`),'reverse scroll '+prop);
+    assert.equal(await a.ev('d.S.page'),active);
+  }
+  await checkPageArrows('scrollLeft');
+  const activeSheet=await a.ev('d.S.page');
   await flick('.pages',true);
   assert.equal(await a.ev('d.S.page'),activeSheet);
   await setPanelScale(105);
+  await checkPageArrows('scrollTop');
   await flick('.pages',false);
   assert.equal(await a.ev('d.S.page'),activeSheet);
   await a.ev("document.querySelector('.toolbar [data-grp=shapes]').click()");
@@ -335,6 +368,11 @@ try {
   await a.mouse('mousePressed',12,402);
   await a.mouse('mouseReleased',12,402,0);
   await until(()=>a.ev("!!document.querySelector('.radial')"),'quick tools open without moving the mouse');
+  const eye = '.tr button[aria-pressed]';
+  await b.ev(`document.querySelector('${eye}').click()`);
+  assert.ok(await b.ev('d.S.follow'), 'eye enables following the other participant');
+  await b.ev(`document.querySelector('${eye}').click()`);
+  assert.equal(await b.ev('d.S.follow'),null);
   assert.deepEqual(errors,[]);
   console.log({directMs,backupMs,recoveryMs,stylusMs:Date.now()-start,committed:9,bulkBytes:1500000,chromeErrors:errors.length});
 } finally {

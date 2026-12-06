@@ -565,21 +565,36 @@ function drawImplicit(ctx, f, it, view, X, Y, scale) {
     const dx = (xmax - xmin) / nx, dy = (ymax - ymin) / ny;
     const V = new Float64Array((nx + 1) * (ny + 1));
     for (let j = 0; j <= ny; j++) for (let i = 0; i <= nx; i++) V[j * (nx + 1) + i] = safe(f.F, xmin + i * dx, ymin + j * dy);
-    const lerp = (a, b, va, vb) => a + (b - a) * (va / (va - vb));
+    // A sign change can bracket a pole. Only join edges where the residual
+    // actually approaches zero; a pole grows as the interval gets narrower.
+    function crossing(ax, ay, bx, by, va, vb) {
+      if (va === 0) return [ax, ay];
+      if (vb === 0) return [bx, by];
+      const tolerance = Math.min(Math.abs(va), Math.abs(vb)) * 0.02;
+      for (let step = 0; step < 16; step++) {
+        const t = step % 2 === 0 ? va / (va - vb) : 0.5;
+        const x = ax + t * (bx - ax), y = ay + t * (by - ay);
+        const v = safe(f.F, x, y);
+        if (!Number.isFinite(v)) return null;
+        if (Math.abs(v) <= tolerance) return [x, y];
+        if ((v < 0) === (va < 0)) { ax = x; ay = y; va = v; }
+        else { bx = x; by = y; vb = v; }
+      }
+      return null;
+    }
     for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
       const x0 = xmin + i * dx, y0 = ymin + j * dy, x1 = x0 + dx, y1 = y0 + dy;
       const a = V[j * (nx + 1) + i], b = V[j * (nx + 1) + i + 1], c = V[(j + 1) * (nx + 1) + i + 1], d = V[(j + 1) * (nx + 1) + i];
       if (![a, b, c, d].every(Number.isFinite)) continue;
       const pts = [];
-      if ((a < 0) !== (b < 0)) pts.push([lerp(x0, x1, a, b), y0]);
-      if ((b < 0) !== (c < 0)) pts.push([x1, lerp(y0, y1, b, c)]);
-      if ((c < 0) !== (d < 0)) pts.push([lerp(x1, x0, c, d), y1]);
-      if ((d < 0) !== (a < 0)) pts.push([x0, lerp(y1, y0, d, a)]);
-      // разрыв (1/x и т.п.), а не кривая: значения по краям клетки огромные
-      const big = Math.max(Math.abs(a), Math.abs(b), Math.abs(c), Math.abs(d));
-      if (pts.length >= 2 && big < 1e6) {
+      if ((a < 0) !== (b < 0)) pts.push(crossing(x0, y0, x1, y0, a, b));
+      if ((b < 0) !== (c < 0)) pts.push(crossing(x1, y0, x1, y1, b, c));
+      if ((c < 0) !== (d < 0)) pts.push(crossing(x1, y1, x0, y1, c, d));
+      if ((d < 0) !== (a < 0)) pts.push(crossing(x0, y1, x0, y0, d, a));
+      if (pts.length >= 2) {
         for (let k = 0; k + 1 < pts.length; k += 2) {
           const [p, q] = [pts[k], pts[k + 1]];
+          if (!p || !q) continue;
           if (f.cond && !(f.cond(p[0], p[1]) && f.cond(q[0], q[1]))) continue;
           segs.push(p[0], p[1], q[0], q[1]);
         }

@@ -9,7 +9,8 @@ const FUNCS = {
   sin: Math.sin, cos: Math.cos, tan: Math.tan, tg: Math.tan,
   cot: (x) => 1 / Math.tan(x), ctg: (x) => 1 / Math.tan(x),
   asin: Math.asin, arcsin: Math.asin, acos: Math.acos, arccos: Math.acos,
-  atan: Math.atan, arctan: Math.atan, arctg: Math.atan,
+  atan: Math.atan, atg: Math.atan, arctan: Math.atan, arctg: Math.atan,
+  arccot: (x) => Math.atan2(1, x), arcctg: (x) => Math.atan2(1, x),
   sinh: Math.sinh, cosh: Math.cosh, tanh: Math.tanh,
   sqrt: Math.sqrt, cbrt: Math.cbrt, abs: Math.abs, exp: Math.exp,
   ln: Math.log, lg: Math.log10, log: Math.log10, floor: Math.floor, ceil: Math.ceil,
@@ -18,7 +19,7 @@ const FUNCS = {
 const NAMES = [...Object.keys(FUNCS), 'pi'].sort((a, b) => b.length - a.length);
 
 function tokenize(src) {
-  const s = src
+  const s = src.replace(/арктангенс|арктан|арктг/gi, 'arctg')
     .replace(/[−–—]/g, '-').replace(/[×·∙]/g, '*').replace(/÷/g, '/')
     .replace(/≤/g, '<=').replace(/≥/g, '>=').replace(/π/g, 'pi').replace(/√/g, 'sqrt').replace(/²/g, '^2').replace(/³/g, '^3')
     .replace(/(\d),(\d)/g, '$1.$2').toLowerCase();
@@ -100,7 +101,15 @@ function parseExpr(text, env = { p: {} }) {
       const f = FUNCS[k.v];
       let arg;
       if (eat('(')) { arg = expr(); if (!eat(')')) throw new Error('Не закрыта скобка'); }
-      else arg = power(); // sin x, sin 2x
+      else {
+        const first = peek()?.t;
+        const coefficient = first === 'num' || ((first === '-' || first === '+') && tk[p + 1]?.t === 'num');
+        arg = unary();
+        if (coefficient && peek()?.t === 'var') {
+          const factor = arg, variable = power();
+          arg = (x, y) => factor(x, y) * variable(x, y);
+        }
+      }
       if (eat('^')) { const ex = unary(); return (x, y) => Math.pow(f(arg(x, y)), ex(x, y)); } // sin(x)^2
       return (x, y) => f(arg(x, y));
     }
@@ -202,7 +211,7 @@ function splitPoint(inner) {
 function compilePoint(src, env) {
   const m = src.match(PT_RE); if (!m) return null;
   // f(x) = …, sin(x) и т. п. — не точки
-  if (m[1] && /^(sin|cos|tg|tan|ctg|cot|ln|lg|log|sqrt|abs|exp|arcsin|arccos|arctg|f|g|h|y)$/i.test(m[1])) return null;
+  if (m[1] && (Object.hasOwn(FUNCS, m[1].toLowerCase()) || /^(арктангенс|арктан|арктг|f|g|h|y)$/i.test(m[1]))) return null;
   const parts = splitPoint(m[2]); if (!parts) return null;
   const a = parseExpr(parts[0], env), b = parseExpr(parts[1], env);
   if (a.hasY || b.hasY || a.hasX || b.hasX) throw new Error('В координатах точки не может быть x или y: пишите числа, например A(2; 3)');

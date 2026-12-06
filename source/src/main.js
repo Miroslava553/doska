@@ -103,7 +103,7 @@ const TOOLS = [
   { id: 'graph', key: 'G', name: 'График функции' },
   { id: 'note', key: '', name: 'Стикер' }, // стикеры убраны из панели; старые на досках по-прежнему видны и правятся
   { id: 'image', key: 'I', name: 'Картинка или PDF' },
-  { id: 'laser', key: 'U', name: 'Указка', hint: 'Наведите на доску. U / Г — включить и вернуть прежний инструмент. Удерживайте клавишу для короткого показа.' },
+  { id: 'laser', key: 'U', name: 'Указка', hint: 'Наведите, чтобы показать место. Нажмите и ведите, чтобы оставить светящийся след. U / Г — включить или вернуть прежний инструмент.' },
 ];
 for (const [k, f] of Object.entries(FIGS)) TOOLS.push({ id: 'fig:' + k, name: f.name, fig: k, g: f.g, hidden: true });
 
@@ -942,7 +942,10 @@ function startBoard(room) {
         if (S.follow === o.id) S.follow = null;
         break;
       case 'cur':
-        if (o.hide) remoteCursors.delete(o.id);
+        if (o.laser && Array.isArray(o.trail) && o.trail.length <= 256 && o.trail.length % 4 === 0 && o.trail.every(Number.isFinite)) {
+          for (let i = 0; i < o.trail.length; i += 4) rememberLaserSegment(o.page, ...o.trail.slice(i, i + 4));
+        }
+        if (o.hide || !o.laser) remoteCursors.delete(o.id);
         else remoteCursors.set(o.id, { ...o, at: Date.now() });
         break;
       case 'inkNeed':
@@ -1128,27 +1131,71 @@ function startBoard(room) {
     viewSendT = setTimeout(() => { viewSendT = 0; hub.broadcast(viewMsg()); }, 120);
   }
   let cursorTimer = 0, pendingCursor = null;
-  function sendCursor(x, y, laser = false) {
-    pendingCursor = { t: 'cur', id: me.id, page: S.page, x, y, color: me.color, laser };
-    if (!cursorTimer) cursorTimer = setTimeout(() => {
-      cursorTimer = 0;
-      if (pendingCursor) hub.broadcast(pendingCursor);
+  const laserSegments = [], outgoingTrail = [];
+  let laserPress = null;
+  function rememberLaserSegment(page, x0, y0, x1, y1) {
+    laserSegments.push({ page, x0, y0, x1, y1, time: performance.now() });
+  }
+  function extendTrail(e) {
+    const [x, y] = toWorld(e.clientX, e.clientY);
+    const { last } = laserPress;
+    if (last && last[0] === x && last[1] === y) return;
+    const segment = [...(last || [x, y]), x, y];
+    rememberLaserSegment(S.page, ...segment);
+    outgoingTrail.push(...segment);
+    laserPress.last = [x, y];
+    if (outgoingTrail.length >= 256) flushPointer();
+  }
+  function flushPointer() {
+    clearTimeout(cursorTimer); cursorTimer = 0;
+    if (pendingCursor) {
+      if (outgoingTrail.length) pendingCursor.trail = outgoingTrail.splice(0);
+      hub.broadcast(pendingCursor);
       pendingCursor = null;
-    }, 40);
+    }
+  }
+  function sendPointerPosition(x, y) {
+    pendingCursor = { t: 'cur', id: me.id, page: S.page, x, y, laser: true };
+    if (!cursorTimer) cursorTimer = setTimeout(flushPointer, 40);
+  }
+
+  function paintLaserTrail(ctx) {
+    if (!laserSegments.length) return;
+    const now = performance.now(), life = 800;
+    let first = 0;
+    while (first < laserSegments.length && now - laserSegments[first].time >= life) first++;
+    laserSegments.splice(0, first);
+    if (!laserSegments.length) return;
+    ctx.save(); ctx.lineCap = 'round'; ctx.strokeStyle = ctx.fillStyle = '#ff2449';
+    ctx.lineWidth = 2.5; ctx.shadowColor = '#ff2449'; ctx.shadowBlur = 6;
+    for (const s of laserSegments) {
+      if (s.page !== S.page) continue;
+      ctx.globalAlpha = 1 - (now - s.time) / life;
+      const [x, y] = toScreen(s.x0, s.y0);
+      ctx.beginPath();
+      if (s.x0 === s.x1 && s.y0 === s.y1) { ctx.arc(x, y, 2.8, 0, Math.PI * 2); ctx.fill(); }
+      else { ctx.moveTo(x, y); ctx.lineTo(...toScreen(s.x1, s.y1)); ctx.stroke(); }
+    }
+    ctx.restore(); invalidate(false);
   }
 
   function paintLaser(ctx, x, y) {
     ctx.save();
-    ctx.fillStyle = 'rgba(255,60,78,.15)';
-    ctx.beginPath(); ctx.arc(x, y, 13, 0, Math.PI * 2); ctx.fill();
-    ctx.beginPath(); ctx.arc(x, y, 5, 0, Math.PI * 2);
-    ctx.fillStyle = '#e52948'; ctx.fill();
-    ctx.strokeStyle = '#fff'; ctx.lineWidth = 1.5; ctx.stroke();
+    ctx.translate(x, y);
+    ctx.rotate(Math.PI / 4);
+    ctx.lineCap = 'round';
+    const segment = (from, to, width, color) => {
+      ctx.beginPath(); ctx.moveTo(0, from); ctx.lineTo(0, to);
+      ctx.lineWidth = width; ctx.strokeStyle = color; ctx.stroke();
+    };
+    segment(0, -21, 4, '#fff');
+    segment(-4, -21, 2.3, '#293345');
+    segment(0, -4, 2.3, '#e52948');
     ctx.restore();
   }
   let laserPoint = null, laserHeartbeat = 0, touchLaserTimeout = 0, laserReturnTool = 'pen';
   function sendLaser() {
-    if (laserPoint) sendCursor(...toWorld(...laserPoint), true);
+    if (laserPoint) sendPointerPosition(...toWorld(...laserPoint));
   }
   function showLaser(sx, sy) {
     clearTimeout(touchLaserTimeout);
@@ -1158,7 +1205,9 @@ function startBoard(room) {
     invalidate(false);
   }
   function hideLaser() {
+    laserPress = null;
     if (!laserPoint) return;
+    flushPointer();
     clearTimeout(touchLaserTimeout); clearInterval(laserHeartbeat); laserHeartbeat = 0;
     laserPoint = null; pendingCursor = null;
     hub.broadcast({ t: 'cur', id: me.id, hide: true });
@@ -1295,14 +1344,12 @@ function startBoard(room) {
       }
     }
     if (g && g.drawScreen) g.drawScreen(octx);
+    paintLaserTrail(octx);
     if (laserPoint) paintLaser(octx, ...laserPoint);
     for (const c of remoteCursors.values()) {
       if (c.page !== S.page) continue;
       const [x, y] = toScreen(c.x, c.y);
-      if (c.laser) { paintLaser(octx, x, y); continue; }
-      octx.save(); octx.beginPath(); octx.arc(x, y, 4, 0, 2 * Math.PI);
-      octx.fillStyle = c.color || '#4263eb'; octx.fill(); octx.strokeStyle = '#fff';
-      octx.lineWidth = 1.5; octx.stroke(); octx.restore();
+      paintLaser(octx, x, y);
     }
     ovVis.setTransform(1, 0, 0, 1, 0, 0); ovVis.globalCompositeOperation = 'copy'; ovVis.drawImage(ovBuf, 0, 0); ovVis.globalCompositeOperation = 'source-over';
   }
@@ -1823,10 +1870,19 @@ function startBoard(room) {
       if (poly) invalidate(false);
       if (S.tool === 'select') hoverCursor(e.clientX, e.clientY);
     }
-    if (S.tool === 'laser' && !gesture && !S.space && !pinch) showLaser(e.clientX, e.clientY);
-    else if (kind !== 'touch' || !pinch) { const [wx, wy] = toWorld(e.clientX, e.clientY); sendCursor(wx, wy); }
+    if (S.tool === 'laser' && !gesture && !S.space && !pinch) {
+      showLaser(e.clientX, e.clientY);
+      if (laserPress?.id === e.pointerId) {
+        if (e.buttons & 1) extendTrail(e); else laserPress = null;
+      }
+    }
   }
   function onUp(e) {
+    if (laserPress?.id === e.pointerId) {
+      if (e.type === 'pointerup') { showLaser(e.clientX, e.clientY); extendTrail(e); flushPointer(); }
+      laserPress = null;
+      if (e.type === 'pointercancel') hideLaser();
+    }
     if (laserPoint && e.pointerType === 'touch') {
       if (e.type === 'pointercancel') hideLaser();
       else touchLaserTimeout = setTimeout(hideLaser, 1800);
@@ -1975,7 +2031,10 @@ function startBoard(room) {
 
   function toolGesture(pt, e) {
     switch (S.tool) {
-      case 'laser': showLaser(e.clientX, e.clientY); return null;
+      case 'laser':
+        showLaser(e.clientX, e.clientY);
+        if (e.button === 0) { laserPress = { id: e.pointerId, last: null }; extendTrail(e); }
+        return null;
       case 'pen': case 'hl': case 'dpen': return inkGesture(pt, e);
       case 'eraser': return eraserGesture(pt);
       case 'select': return selectGesture(pt, e);
@@ -3073,6 +3132,8 @@ function startBoard(room) {
   const GRAPH_TPL = [
     ['Прямая', '2x + 1'], ['Парабола', 'x^2 - 2x - 3'], ['Гипербола', '4/x'], ['Корень', 'sqrt(x)'], ['Модуль', '|x - 1|'],
     ['Кубическая', 'x^3 - 3x'], ['Показательная', '2^x'], ['Логарифм', 'ln(x)'], ['sin', 'sin(x)'], ['cos', 'cos(x)'], ['tg', 'tg(x)'],
+    ['Арксинус', 'arcsin(x)'], ['Арккосинус', 'arccos(x)'],
+    ['Арктангенс', 'arctg(x)'], ['Арккотангенс', 'arcctg(x)'],
     ['Окружность', '(x - 1)^2 + (y + 2)^2 = 9'], ['Эллипс', 'x^2/9 + y^2/4 = 1'], ['Кусочная', 'x^2 + 2, x >= -1; -2x + 1, x < -1'],
     ['Точка', 'A(2; 3)'], ['Прямая x = a', 'x = 2'], ['Неравенство', 'y > x^2 - 4'], ['Полоса', '-1 <= x < 3'],
     ['С параметрами', 'a(x - b)^2 + c'], ['Круг', 'x^2 + y^2 <= 9'],
@@ -4824,7 +4885,35 @@ function startBoard(room) {
 
   const menuBtn = el('button', { class: 'tbtn', title: 'Меню', onclick: () => openMenu(menuBtn) }, icon('menu'));
   const pagesBox = el('div', { class: 'pages' });
-  new ResizeObserver(scrollActiveTab).observe(pagesBox);
+  const verticalPages = () => getComputedStyle(pagesBox).flexDirection === 'column';
+  function pageArrow(dir, label) {
+    return el('button', { class: 'page-arrow ' + (dir < 0 ? 'prev' : 'next'), title: label,
+      'aria-label': label, onclick: () => {
+        const vertical = verticalPages();
+        const size = vertical ? pagesBox.clientHeight : pagesBox.clientWidth;
+        pagesBox.scrollBy({ [vertical ? 'top' : 'left']: dir * size,
+          behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });
+      } });
+  }
+  const prevPage = pageArrow(-1, 'Прокрутить к предыдущим листам');
+  const nextPage = pageArrow(1, 'Прокрутить к следующим листам');
+  const pageNav = el('div', { class: 'page-nav' }, prevPage, pagesBox, nextPage);
+  function updatePageArrows() {
+    const vertical = verticalPages();
+    const offset = vertical ? pagesBox.scrollTop : pagesBox.scrollLeft;
+    const max = vertical ? pagesBox.scrollHeight - pagesBox.clientHeight : pagesBox.scrollWidth - pagesBox.clientWidth;
+    prevPage.disabled = offset <= 1;
+    nextPage.disabled = offset >= max - 1;
+  }
+  pagesBox.addEventListener('scroll', updatePageArrows, { passive: true });
+  pagesBox.addEventListener('wheel', (e) => {
+    if (e.ctrlKey || e.shiftKey || !e.deltaY || Math.abs(e.deltaX) >= Math.abs(e.deltaY)) return;
+    if (pagesBox.scrollWidth <= pagesBox.clientWidth + 1) return;
+    const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? pagesBox.clientWidth : 1;
+    pagesBox.scrollLeft += e.deltaY * unit;
+    e.preventDefault();
+  }, { passive: false });
+  new ResizeObserver(() => { scrollActiveTab(); updatePageArrows(); }).observe(pagesBox);
   const titleBtn = el('button', { class: 'btitle', onclick: () => editTitle() });
   const menuTitle = el('span');
   const titleAction = el('button', { class: 'mi board-title-action', onclick: () => editTitle(menuBtn) }, menuTitle, icon('pen'));
@@ -4832,7 +4921,7 @@ function startBoard(room) {
   titleBtn.addEventListener('pointerenter', () => { if (titleBtn.scrollWidth > titleBtn.clientWidth) { titleTip.textContent = boardTitle(); titleTip.hidden = false; const r = titleBtn.getBoundingClientRect(); titleTip.style.left = r.left + 'px'; titleTip.style.top = r.bottom + 6 + 'px'; } });
   titleBtn.addEventListener('pointerleave', () => { titleTip.hidden = true; });
   const addPageBtn = el('button', { class: 'page add', title: 'Новый лист — Shift+N', onclick: () => addPage() }, '+');
-  topLeft.append(menuBtn, titleBtn, el('div', { class: 'sep' }), pagesBox, addPageBtn);
+  topLeft.append(menuBtn, titleBtn, el('div', { class: 'sep' }), pageNav, addPageBtn);
   document.body.append(titleTip);
   const TITLE_MAX = 40;
   const boardTitle = () => yMeta.get('title') || '';
@@ -4862,13 +4951,15 @@ function startBoard(room) {
   yMeta.observe(() => renderTitle());
   function renderPages() {
     pagesBox.innerHTML = '';
-    for (const p of pages()) {
+    const sheets = pages();
+    prevPage.hidden = nextPage.hidden = sheets.length <= 1;
+    for (const p of sheets) {
       const b = el('button', { class: 'page' + (p.id === S.page ? ' on' : ''), 'data-page': p.id, title: p.name + ' — правая кнопка: переименовать, удалить и др.', onclick: () => setPage(p.id) }, p.name);
       b.classList.toggle('numbered-page', /^Лист \d+$/.test(p.name));
       b.addEventListener('contextmenu', (e) => { e.preventDefault(); pageMenu(p.id, e.clientX, e.clientY); });
       pagesBox.append(b);
     }
-    requestAnimationFrame(scrollActiveTab);
+    requestAnimationFrame(() => { scrollActiveTab(); updatePageArrows(); });
   }
 
   function openMenu(anchor) {
@@ -4973,7 +5064,7 @@ function startBoard(room) {
   const matBtn = el('button', { class: 'tbtn', title: 'Материалы. Картинки, PDF и заготовки по папкам', onclick: () => mat.toggle() }, icon('folder'), el('span', { class: 'tlock', html: ICONS.lock }));
   const paintMatBtn = () => matBtn.classList.toggle('pro-locked', ACCOUNTS && !isPro());
   paintMatBtn(); onAccount(paintMatBtn);
-  topRight.append(...[statusBtn, shareBtn, ACCOUNTS ? matBtn : null, exitBtn].filter(Boolean));
+  topRight.append(...[statusBtn, shareBtn, followBtn, ACCOUNTS ? matBtn : null, exitBtn].filter(Boolean));
   // Заготовка из Материалов: те же объекты, что были выделены, — по центру точки
   function insertClip(arr, at) {
     if (!arr?.length) return;
@@ -5212,6 +5303,7 @@ function startBoard(room) {
     statusBtn.className = 'status ' + cls; statusBtn.innerHTML = '';
     statusBtn.append(el('span', { class: 'led' })); statusBtn.title = text; statusBtn.setAttribute('aria-label', text);
     followBtn.classList.toggle('on', !!S.follow);
+    followBtn.setAttribute('aria-pressed', String(!!S.follow));
     followBtn.disabled = !peer; summonBtn.disabled = !peer;
   }
   hub.on('status', (st) => {

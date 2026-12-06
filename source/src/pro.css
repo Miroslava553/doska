@@ -693,7 +693,18 @@ body[data-bar="top"] .tl.compact-title .btitle:not([hidden]) {
   display: block; grid-column: 2 / 4; grid-row: 1; min-width: 0; max-width: 100%; width: 100%; height: 100%;
   text-align: left; padding: 0 6px; font-size: calc(13px * var(--panel-scale));
 }
-.tl.compact-title:has(.btitle:not([hidden])) .pages { grid-column: 2; grid-row: 2; }
+.tl.compact-title:has(.btitle:not([hidden])) .page-nav { grid-column: 2; grid-row: 2; }
+.page-nav { display: flex; min-width: 0; align-items: stretch; }
+.page-nav .pages { min-width: 0; }
+.page-arrow { flex: 0 0 20px; padding: 0; border: 0; border-radius: 5px; background: transparent; color: #526179; display: grid; place-items: center; }
+.page-arrow[hidden] { display: none; }
+.page-arrow:disabled { visibility: hidden; }
+.page-arrow:hover, .page-arrow:focus-visible { background: var(--accent-soft); color: var(--accent); }
+.page-arrow::before { content: ''; width: 6px; height: 6px; border: solid currentColor; border-width: 0 1.8px 1.8px 0; transform: rotate(-45deg); }
+.page-arrow.prev::before { transform: rotate(135deg); }
+.side-columns .page-nav { flex-direction: column; }
+.side-columns .page-arrow.next::before { transform: rotate(45deg); }
+.side-columns .page-arrow.prev::before { transform: rotate(225deg); }
 .tl.compact-title:has(.btitle:not([hidden])) .page { height: 100%; }
 .tl.compact-title:has(.btitle:not([hidden])) :is(.pages,.add) { align-self: stretch; }
 .tl.compact-title:has(.btitle:not([hidden])) .add { grid-column: 3; grid-row: 2; }
@@ -791,6 +802,9 @@ body:not([data-bar="top"]) .toolbar .tbtn .ic, body:not([data-bar="top"]) .toolb
 .side-columns .tl .pages {
   flex-direction: column; overflow: hidden auto; min-height: max(44px, calc(44px * var(--control-scale)));
   max-height: 38vh;
+}
+.side-columns .page-nav:has(.page-arrow:not([hidden])) .pages {
+  max-height: max(44px, calc(38vh - 40px));
 }
 .side-columns .pages .page { padding-inline: 3px; text-overflow: ellipsis; overflow: hidden; }
 .side-columns .pages .numbered-page { white-space: normal; text-overflow: clip; line-height: 1.08; }
