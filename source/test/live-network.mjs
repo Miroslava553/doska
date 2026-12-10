@@ -125,6 +125,7 @@ try {
   await b.ev('window.dropNextInk = true');
   await a.mouse('mouseMoved',670,400);
   await until(()=>b.ev('!window.dropNextInk'),'lost middle packet');
+  await until(()=>b.pixel(670,350),'missing tail repaired while the pen rests',2500);
   await a.mouse('mouseMoved',740,400);
   await until(async()=>await b.pixel(670,350) && await b.pixel(700,400),'repaired missing corner');
   await a.mouse('mouseReleased',740,400,0);
@@ -160,6 +161,32 @@ try {
   await a.pen('mouseReleased',670,200);
   await until(async()=>(await strokes(b)).length===9,'long stylus stroke committed');
   assert.deepEqual(await strokes(a),await strokes(b));
+  // Sample a point behind the tip on every animation frame, across pen-up.
+  const initialStrokes = new Set(await strokes(a));
+  await a.pen('mousePressed',715,450);
+  await a.pen('mouseMoved',780,450);
+  await until(()=>a.pixel(746,450),'ink visible under moving pen');
+  await a.ev(`window.inkFrames = []; window.sampleInk = () => {
+    const sample = id => document.getElementById(id).getContext('2d').getImageData(746,450,1,1).data;
+    inkFrames.push(sample('cv-over')[3] > 45 || sample('cv-main')[0] < 130);
+    if (inkFrames.length < 12) requestAnimationFrame(sampleInk);
+  }; sampleInk()`);
+  await a.pen('mouseMoved',845,450);
+  await a.pen('mouseReleased',845,450);
+  await until(()=>a.ev('inkFrames.length===12'),'pen frame samples');
+  assert.ok(await a.ev('inkFrames.every(Boolean)'),'no empty frame at pen-up');
+  await until(async()=>(await strokes(b)).length===10,'eraser target synced');
+  const eraseTarget=(await strokes(b)).find(id=>!initialStrokes.has(id));
+  await a.ev("d.setTool('eraser');d.setTool('eraser')");
+  await a.pen('mousePressed',780,417);
+  await a.pen('mouseReleased',780,478);
+  await until(()=>b.ev('!!d.items.get('+JSON.stringify(eraseTarget)+')?.cuts?.length'),'precise erase across pen-up');
+  await a.ev("d.setTool('eraser')");
+  await a.pen('mousePressed',746,417);
+  await a.pen('mouseReleased',746,478);
+  await until(async()=>(await strokes(b)).length===9,'whole stroke erased across pen-up');
+  assert.deepEqual(await strokes(a),await strokes(b));
+  await a.ev("d.setTool('pen')");
   // The pointer is a transient overlay in world coordinates, including when
   // one person has zoomed in. Holding still must keep it visible.
   await a.ev("document.querySelector('[aria-label=\"Указка\"]').click()");
@@ -171,8 +198,8 @@ try {
     const ctx=document.querySelector('#cv-over').getContext('2d');
     const tip=ctx.getImageData(${x}-2,${y}-1,4,4).data;
     const grip=ctx.getImageData(${x}+7,${y}-11,5,5).data;
-    return tip.some((r,i)=>i%4===0 && r>210 && tip[i+1]<75 && tip[i+2]<100 && tip[i+3]>220)
-      && grip.some((r,i)=>i%4===0 && r<70 && grip[i+1]<80 && grip[i+2]<100 && grip[i+3]>220);
+    return tip.some((r,i)=>i%4===0 && r>230 && tip[i+1]>80 && tip[i+2]<155 && tip[i+3]>220)
+      && grip.some((r,i)=>i%4===0 && r<85 && grip[i+1]<96 && grip[i+2]<126 && grip[i+3]>220);
   })()`);
   const itemCount=await b.ev('d.items.size');
   await a.mouse('mouseMoved',600,380,0);

@@ -184,7 +184,7 @@ export class Hub {
     return { peers: [...seen.values()], tabs, peerState: this.peerState, peerError: this.peerError, nostrOpen, nostrTotal, relayOpen, startedAt: this.startedAt || 0, online: !!this.startedAt };
   }
   broadcast(o) {
-    const ordered = ['cur', 'pv', 'summon', 'view'].includes(o.t);
+    const ordered = ['cur', 'pv', 'summon', 'view', 'inkHead'].includes(o.t);
     const s = JSON.stringify(ordered ? { ...o, sender: this.me.id, seq: ++this.seq } : o);
     for (const l of this.links) if (l.alive) try { l.pipe.send(s); } catch {}
   }
@@ -253,7 +253,7 @@ export class Hub {
         let burst = 0;
         try {
           while ((live.length || bulk.length) && ws.readyState === 1 && R.pipes.get(pid) === pipe) {
-            if (ws.bufferedAmount > 64 * 1024) { await new Promise(resolve => setTimeout(resolve, 12)); continue; }
+            if (ws.bufferedAmount > CHUNK) { await new Promise(resolve => setTimeout(resolve, 8)); continue; }
             // Let the pen through when syncing images, but keep the document progressing.
             const interactive = live.length && (!bulk.length || burst < 8);
             const d = (interactive ? live : bulk).shift();
@@ -270,7 +270,10 @@ export class Hub {
       }
       const pipe = {
         send: (d) => {
-          (typeof d === 'string' ? live : bulk).push(d);
+          // A finished letter is a small document update. Keep it alongside
+          // the live pen instead of behind every chunk of an image upload.
+          const smallEdit = d[0] === T_UPDATE && d.byteLength <= 4096;
+          (typeof d === 'string' || smallEdit ? live : bulk).push(d);
           void drain();
         },
         close: () => { if (R.pipes.get(pid) === pipe) R.pipes.delete(pid); },
@@ -319,8 +322,8 @@ export class Hub {
   retryRelay() {
     const R = this.relay; if (!R || this.stopped) return;
     clearTimeout(R.timer);
-    const ms = Math.min(15000, 1000 * 2 ** Math.min(R.tries++, 4));
-    R.timer = setTimeout(() => this.connectRelay(), ms + Math.random() * 500);
+    const ms = Math.min(15000, 250 * 2 ** Math.min(R.tries++, 6));
+    R.timer = setTimeout(() => this.connectRelay(), ms + Math.random() * 250);
   }
   // Запасной путь знакомства: открытые Nostr-реле (их десятки по миру, блокировка одного не страшна)
   async startNostr(room) {

@@ -25,7 +25,7 @@ export const ICONS = {
   graph: s('<path d="M4 3.5v17h16.5"/><path d="M6.5 16.5c2.5-9 5-10.5 7-6s3.5 3 5.5-5"/>'),
   note: s('<path d="M5 4h14v10.5L13.5 20H5z" fill="currentColor" fill-opacity=".12"/><path d="M13.5 20v-5.5H19"/>'),
   image: s('<rect x="3.5" y="5" width="17" height="14" rx="2"/><circle cx="9" cy="10" r="1.6"/><path d="M20.5 16l-4.5-4.5L7 19"/>'),
-  laser: s('<path d="M7.5 16.5 20 4" stroke-width="2.4"/><path d="m4 20 3.5-3.5" stroke="#e52948" stroke-width="2.4"/>'),
+  laser: s('<path d="m9 13.2 8.3-8.3a1.9 1.9 0 0 1 2.7 2.7l-8.3 8.3z" fill="currentColor" fill-opacity=".09"/><path d="m9.5 15.4-3 3" stroke="#ff697d" stroke-width="2.6"/><circle cx="4.3" cy="20.5" r="1" fill="#ff8494" stroke="none"/>'),
   pdf: s('<path d="M6 3h8l4 4v14H6z"/><path d="M14 3v5h4M9 13h6m-6 4h4"/>'),
   undo: s('<path d="M9 14L4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 010 11H11"/>'),
   redo: s('<path d="M15 14l5-5-5-5"/><path d="M20 9H9.5a5.5 5.5 0 000 11H13"/>'),

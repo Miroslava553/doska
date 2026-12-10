@@ -278,11 +278,7 @@ function feedbackDialog(kind = 'idea') {
 let room = roomFromHash();
 enablePenScrolling();
 const standaloneDemo = document.documentElement.hasAttribute('data-board-demo');
-if (!room && !location.hash && (standaloneDemo || (SERVER && !location.search))) {
-  room = newRoomCode();
-  LS.set('created:' + room, 1);
-  history.replaceState(null, '', location.href + '#r=' + room);
-}
+
 // Переезд со старого адреса: старая страница передала доски и настройки этого браузера по одноразовой метке
 async function importMoved(token) {
   const data = await fetch('/api/import/' + token).then((r) => (r.ok ? r.json() : null)).catch(() => null);
@@ -750,14 +746,8 @@ function startBoard(room) {
   const cvMain = el('canvas', { id: 'cv-main' });
   const cvOver = el('canvas', { id: 'cv-over' });
   const ctx = cvMain.getContext('2d', { alpha: false });
-  // Верхний слой выводится на экран без ожидания (так линия меньше отстаёт от пера). Очищать такой холст на виду нельзя:
-  // экран может успеть показать его пустым, и линия мигает. Поэтому кадр рисуем на скрытом холсте и целиком переносим.
-  const ovVis = cvOver.getContext('2d', { desynchronized: true });
-  const ovBuf = document.createElement('canvas');
-  const octx = ovBuf.getContext('2d');
-  let endGhost = null; // только что законченная линия: держим её на верхнем слое, пока нижний слой не покажет её сам
-  let inkPresenter = null;
-  try { navigator.ink?.requestPresenter?.({ presentationArea: cvOver }).then((pr) => { inkPresenter = pr; }).catch(() => {}); } catch {}
+  // Both layers are presented together after frameBody commits the stroke.
+  const octx = cvOver.getContext('2d');
   const topLeft = el('div', { class: 'bar tl' });
   const toolbar = el('div', { class: 'bar toolbar' });
   const topRight = el('div', { class: 'bar tr' });
@@ -926,6 +916,9 @@ function startBoard(room) {
   const liveEnded = new Set(); // линии собеседника, которые уже закончены
   setInterval(() => {
     const now = Date.now();
+    // A missing final packet has no later points to expose the gap. Announce
+    // the length while the pen rests, without resending the whole stroke.
+    if (gesture?.syncInk && !liveOut) hub.broadcast({ t: 'inkHead', sid: gesture.sid, peer: me.id, rev: gesture.rev, count: gesture.sent });
     for (const [id, l] of remoteLive) if (now - l.at > 30000) { remoteLive.delete(id); invalidate(false); }
     for (const [id, c] of remoteCursors) if (now - c.at > 1800) { remoteCursors.delete(id); invalidate(false); }
   }, 500);
@@ -948,6 +941,16 @@ function startBoard(room) {
         if (o.hide || !o.laser) remoteCursors.delete(o.id);
         else remoteCursors.set(o.id, { ...o, at: Date.now() });
         break;
+      case 'inkHead': {
+        if (items.has(o.sid) || liveEnded.has(o.sid) || !Number.isSafeInteger(o.count) || o.count <= 0) return;
+        const l = remoteLive.get(o.sid);
+        if (l && l.rev > o.rev) return;
+        if (l) l.at = Date.now();
+        const first = l?.runs[0];
+        const from = l?.rev === o.rev && first?.start === 0 ? first.points.length : 0;
+        if (from < o.count) link.sendJSON({ t: 'inkNeed', to: o.peer, sid: o.sid, rev: o.rev, from });
+        return;
+      }
       case 'inkNeed':
         if (o.to === me.id && gesture?.sid === o.sid && Number.isSafeInteger(o.from) && o.from >= 0)
           gesture.syncInk(link, o.rev === gesture.rev ? o.from : 0);
@@ -1136,10 +1139,19 @@ function startBoard(room) {
   function rememberLaserSegment(page, x0, y0, x1, y1) {
     laserSegments.push({ page, x0, y0, x1, y1, time: performance.now() });
   }
-  function extendTrail(e) {
-    const [x, y] = toWorld(e.clientX, e.clientY);
+  function extendTrail(e, finish = false) {
+    let [x, y] = toWorld(e.clientX, e.clientY);
     const { last } = laserPress;
-    if (last && last[0] === x && last[1] === y) return;
+    if (last) {
+      const distance = Math.hypot(x - last[0], y - last[1]) * S.view.z;
+      if (!distance || (!finish && distance < 1.5)) return;
+      const dt = Math.max(1, e.timeStamp - laserPress.time);
+      const blend = finish ? 1 : Math.max(1 - Math.exp(-dt / 20), 1 - 4 / distance);
+      x = last[0] + (x - last[0]) * blend;
+      y = last[1] + (y - last[1]) * blend;
+    }
+    laserPress.time = e.timeStamp;
+    showLaser(...toScreen(x, y));
     const segment = [...(last || [x, y]), x, y];
     rememberLaserSegment(S.page, ...segment);
     outgoingTrail.push(...segment);
@@ -1166,8 +1178,8 @@ function startBoard(room) {
     while (first < laserSegments.length && now - laserSegments[first].time >= life) first++;
     laserSegments.splice(0, first);
     if (!laserSegments.length) return;
-    ctx.save(); ctx.lineCap = 'round'; ctx.strokeStyle = ctx.fillStyle = '#ff2449';
-    ctx.lineWidth = 2.5; ctx.shadowColor = '#ff2449'; ctx.shadowBlur = 6;
+    ctx.save(); ctx.lineCap = 'round'; ctx.strokeStyle = ctx.fillStyle = '#ff7a88';
+    ctx.lineWidth = 3.6; ctx.shadowColor = '#ff486c'; ctx.shadowBlur = 9 * DPR;
     for (const s of laserSegments) {
       if (s.page !== S.page) continue;
       ctx.globalAlpha = 1 - (now - s.time) / life;
@@ -1188,9 +1200,10 @@ function startBoard(room) {
       ctx.beginPath(); ctx.moveTo(0, from); ctx.lineTo(0, to);
       ctx.lineWidth = width; ctx.strokeStyle = color; ctx.stroke();
     };
-    segment(0, -21, 4, '#fff');
-    segment(-4, -21, 2.3, '#293345');
-    segment(0, -4, 2.3, '#e52948');
+    segment(0, -21, 4.5, '#fff');
+    segment(-4, -21, 2.8, '#45516b');
+    ctx.shadowColor = '#ff486c'; ctx.shadowBlur = 4 * DPR;
+    segment(0, -4, 3, '#ff697d');
     ctx.restore();
   }
   let laserPoint = null, laserHeartbeat = 0, touchLaserTimeout = 0, laserReturnTool = 'pen';
@@ -1240,7 +1253,7 @@ function startBoard(room) {
       g.sent += count; i += count;
       if (liveOut.pts.length >= 384) flushInk();
     }
-    if (liveOut && !liveTimer) liveTimer = setTimeout(flushInk, 24);
+    if (liveOut && !liveTimer) liveTimer = setTimeout(flushInk, 16);
   }
   function replaceInk(g, pts) {
     liveOut = null; // keep the existing send deadline during continuous Shift movement
@@ -1254,7 +1267,6 @@ function startBoard(room) {
 
   function renderOver() {
     const v = S.view;
-    if (ovBuf.width !== cvOver.width || ovBuf.height !== cvOver.height) { ovBuf.width = cvOver.width; ovBuf.height = cvOver.height; }
     octx.setTransform(DPR, 0, 0, DPR, 0, 0);
     octx.clearRect(0, 0, W, H);
     octx.setTransform(DPR * v.z, 0, 0, DPR * v.z, DPR * v.x, DPR * v.y);
@@ -1273,7 +1285,6 @@ function startBoard(room) {
       if (pv.ov && pv.ov.copy) { octx.globalAlpha = 0.75; for (const id of pv.ov.ids) { const it = items.get(id); if (it) drawItem(octx, it, pv.ov, v.z); } octx.globalAlpha = 1; }
     }
     if (g && g.drawOver) g.drawOver(octx);
-    else if (endGhost) { if (performance.now() - endGhost.t < 120) endGhost.draw(octx); else endGhost = null; }
     drawPolyPreview(octx);
     // выделение
     octx.setTransform(DPR, 0, 0, DPR, 0, 0);
@@ -1351,7 +1362,6 @@ function startBoard(room) {
       const [x, y] = toScreen(c.x, c.y);
       paintLaser(octx, x, y);
     }
-    ovVis.setTransform(1, 0, 0, 1, 0, 0); ovVis.globalCompositeOperation = 'copy'; ovVis.drawImage(ovBuf, 0, 0); ovVis.globalCompositeOperation = 'source-over';
   }
 
   // ---------- страницы ----------
@@ -1794,7 +1804,7 @@ function startBoard(room) {
   }
   function startPenRec(btn) {
     penRec = { started: new Date().toISOString(), ua: navigator.userAgent, dpr: devicePixelRatio, zoom: S.view.z, tool: S.tool, prefs: { steady: prefs.steady, gamma: prefs.gamma, thin: prefs.thin }, ev: [], btn,
-      frames: [], long: [], items: items.size, ink: !!inkPresenter, screen: [W, H] };
+      frames: [], long: [], items: items.size, ink: false, screen: [W, H] };
     // долгие задачи браузера (если поддерживается) — видно, что именно тормозит
     try { penRec.po = new PerformanceObserver((l) => { for (const e of l.getEntries()) penRec?.long.push([+e.startTime.toFixed(1), +e.duration.toFixed(1)]); }); penRec.po.observe({ type: 'longtask', buffered: false }); } catch {}
     penRec.timer = setTimeout(stopPenRec, 20000);
@@ -1854,13 +1864,6 @@ function startBoard(room) {
       for (const ev of list) gesture.move(readPoint(ev, kind), ev);
       hover = { sx: e.clientX, sy: e.clientY, kind };
       invalidate(false);
-      if (inkPresenter && e.isTrusted && gesture.inkTrail) {
-        const tr = gesture.inkTrail();
-        if (tr) try {
-          const d = 2 * tr.size * (0.5 - tr.thin * (0.5 - tr.p)) * S.view.z;
-          inkPresenter.updateInkTrailStartPoint(e, { color: tr.color === '#ffffff' ? '#fefefe' : tr.color, diameter: Math.max(1, d) });
-        } catch {}
-      }
     } else if (!gesture) {
       if (S.space && kind !== 'touch' && !e.buttons && hover && hover.kind === kind) {
         S.view.x += e.clientX - hover.sx; S.view.y += e.clientY - hover.sy; viewChanged();
@@ -1871,15 +1874,13 @@ function startBoard(room) {
       if (S.tool === 'select') hoverCursor(e.clientX, e.clientY);
     }
     if (S.tool === 'laser' && !gesture && !S.space && !pinch) {
-      showLaser(e.clientX, e.clientY);
-      if (laserPress?.id === e.pointerId) {
-        if (e.buttons & 1) extendTrail(e); else laserPress = null;
-      }
+      if (laserPress?.id === e.pointerId && (e.buttons & 1)) extendTrail(e);
+      else { if (laserPress?.id === e.pointerId) laserPress = null; showLaser(e.clientX, e.clientY); }
     }
   }
   function onUp(e) {
     if (laserPress?.id === e.pointerId) {
-      if (e.type === 'pointerup') { showLaser(e.clientX, e.clientY); extendTrail(e); flushPointer(); }
+      if (e.type === 'pointerup') { extendTrail(e, true); flushPointer(); }
       laserPress = null;
       if (e.type === 'pointercancel') hideLaser();
     }
@@ -2090,6 +2091,7 @@ function startBoard(room) {
       }
     };
     liveSend(g, sb.keys);
+    flushInk();
     g.move = (p, ev) => {
       if (ev && ev.shiftKey) { stopHold(); sb.straight(p[0], p[1]); replaceInk(g, sb.straightKeys); return; }
       if (sb.straightLine) { sb.unstraight(); replaceInk(g, sb.keys); }
@@ -2105,7 +2107,6 @@ function startBoard(room) {
       c.globalAlpha = 1;
     };
     g.finalPoint = (p) => { if (kind !== 'dash') sb.end(p[0], p[1]); };
-    g.inkTrail = () => (!sb.isDot && !sb.straightLine && kind === 'pen' ? { color: g.color, size: g.size, thin: g.thin, p: sb.lastPressure() } : null);
     g.dbg = () => { const geo = sb.geometry(); return { body: geo[geo.length - 1], tip: sb.tip, raw: sb.raw, inSlop: sb.isDot }; };
     const stopHold = () => {}; // удержание пера больше не включает выделение — можно спокойно думать, не убирая ручку
     g.end = () => {
@@ -2122,8 +2123,6 @@ function startBoard(room) {
         addItem({ id, type: 'stroke', page: g.page, z: prev ? prev.z : zTop(g.page), x: x0, y: y0, s: 1, color: g.color, size: g.size, kind, v: 2, thin: g.thin, ...(q === 100 ? { q } : {}), pts: encodePts(local, q) });
       });
       if (g.prevId) S.hidden.delete(g.prevId);
-      // непрозрачная линия ещё пару кадров остаётся на верхнем слое, иначе на миг пропадает (полупрозрачный маркер дал бы двойной цвет)
-      if (kind !== 'hl') { endGhost = { draw: g.drawOver, t: performance.now() }; setTimeout(() => invalidate(false), 130); }
       lastInk = { id, t: performance.now(), kind, color: g.color, size: g.size, keys: sb.keys, end: sb.isDot ? [sb.start[0], sb.start[1]] : [sb.raw[0], sb.raw[1]] };
       liveEnd(g, true);
     };
@@ -2372,6 +2371,7 @@ function startBoard(room) {
     let last = pt;
     preciseStep(st, pt, pt); add(pt); invalidate();
     g.move = (p) => { preciseStep(st, last, p); last = p; add(p); invalidate(); };
+    g.finalPoint = (p) => { if (p[0] !== last[0] || p[1] !== last[1]) g.move(p); };
     g.end = () => {
       S.hidden = new Set(); S.cutPv = null; S.pieces = null;
       if (!st.ids.size && !st.hidden.size) { invalidate(); return; }
@@ -2441,12 +2441,17 @@ function startBoard(room) {
   function wholeEraserGesture(pt) {
     const sweep = makeWholeEraser();
     const real = new Set();
-    S.hidden = new Set(); S.pieces = null;
+    S.hidden = real; S.pieces = null;
     let last = pt;
     const g = { isEraser: true, sid: uid(), precise: false, pvEraser: () => null };
-    const show = () => { S.hidden = new Set(real); };
-    sweep(pt, pt, eraseR(), real); show(); invalidate();
-    g.move = (p) => { sweep(last, p, eraseR(), real); last = p; show(); invalidate(); };
+    g.move = (p) => {
+      const before = real.size;
+      sweep(last, p, eraseR(), real);
+      last = p;
+      if (real.size !== before) invalidate();
+    };
+    g.move(pt);
+    g.finalPoint = (p) => { if (p[0] !== last[0] || p[1] !== last[1]) g.move(p); };
     g.end = () => {
       S.hidden = new Set(); S.pieces = null;
       if (!real.size) return;
