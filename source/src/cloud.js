@@ -24,39 +24,10 @@ export async function api(method, path, body, { raw = false, keepalive = false, 
   return data;
 }
 
-// ---------- список досок в аккаунте ----------
-// В браузере список лежит в localStorage (recent). После входа он объединяется со списком в аккаунте.
-export async function syncRecent(LS, { deleted = [] } = {}) {
-  const cloud = await api('GET', '/kv/boards');
-  const local = LS.get('recent', []);
-  const map = new Map(local.map((r) => [r.room, r]));
-  const fold = LS.get('bfolderOf', {});
-  let changed = false;
-  for (const c of cloud) {
-    if (deleted.includes(c.id)) continue;
-    const l = map.get(c.id);
-    if (!l) { map.set(c.id, { room: c.id, t: c.t || 0, title: c.title || '' }); changed = true; }
-    else if ((c.t || 0) > (l.t || 0)) { l.title = c.title || l.title; l.t = c.t; changed = true; }
-    if (c.folder && !fold[c.id]) { fold[c.id] = c.folder; changed = true; }
-  }
-  const cloudBy = new Map(cloud.map((c) => [c.id, c]));
-  const out = [...map.values()].sort((a, b) => b.t - a.t);
-  for (const r of out) { // то, чего нет в аккаунте или что новее там, отправляем
-    const c = cloudBy.get(r.room);
-    if (!c || (r.t || 0) > (c.t || 0) || (fold[r.room] || '') !== (c.folder || '')) await pushBoard(r, fold[r.room]).catch(() => {});
-  }
-  // папки для досок: объединяем по id
-  const bf = await api('GET', '/kv/bfolders').catch(() => []);
-  const lf = LS.get('bfolders', []); const ids = new Set(lf.map((f) => f.id));
-  for (const f of bf) if (!ids.has(f.id) && !f.gone) { lf.push({ id: f.id, name: f.name }); changed = true; }
-  for (const f of lf) if (!bf.some((x) => x.id === f.id)) api('PUT', '/kv/bfolders/' + f.id, { name: f.name, t: Date.now() }).catch(() => {});
-  if (changed) { LS.set('recent', out.slice(0, 200)); LS.set('bfolderOf', fold); LS.set('bfolders', lf); }
-  return changed;
-}
-export const pushBoard = (r, folder) => api('PUT', '/kv/boards/' + r.room, { title: (r.title || '').slice(0, 60), t: r.t || Date.now(), folder: folder || '' });
-export const dropBoard = (room) => api('DELETE', '/kv/boards/' + room).catch(() => {});
-export const putBoardFolder = (f) => api('PUT', '/kv/bfolders/' + f.id, { name: f.name, t: Date.now() }).catch(() => {});
-export const dropBoardFolder = (id) => api('DELETE', '/kv/bfolders/' + id).catch(() => {});
+// An open/title update carries no placement, even from a tab with an old cache.
+export const pushBoard = (r, reopen = false) => api('PUT', '/kv/boards/' + r.room, {
+  title: (r.title || '').slice(0, 60), t: r.t || Date.now(), reopen
+});
 
 // ---------- содержимое доски в аккаунте ----------
 // При открытии подтягиваем с сервера то, что рисовали на других устройствах, и отправляем своё.

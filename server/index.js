@@ -60,7 +60,7 @@ const okEmail = (e) => typeof e === 'string' && e.length <= 120 && /^[^\s@]+@[^\
 const okId = (s) => typeof s === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(s);
 const okRoom = (s) => typeof s === 'string' && /^[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}$/.test(s);
 const COLLS = new Set(['folders', 'files', 'tpls', 'boards', 'bfolders']);
-const FREE_COLLS = new Set(['boards', 'bfolders']); // список досок и папки для досок есть у всех, кто вошёл
+const LIBRARY = new Set(['boards', 'bfolders']);
 function addPeriod(t, period) { // календарный месяц или год; 31 января + месяц = 28 (29) февраля
   const d = new Date(t), day = d.getDate();
   d.setDate(1); d.setMonth(d.getMonth() + (period === 'year' ? 12 : 1));
@@ -441,6 +441,8 @@ route('GET', /^\/api\/admin$/, ({ user }) => {
 });
 
 // облако: записи (папки, материалы, шаблоны, список досок)
+const library = require('./library.js')({ db, tx, fail, okId, okRoom, rnd, canOrganize: user => proActive(subOf(user)) });
+route('POST', /^\/api\/library\/sync$/, async ({user,req}) => library.sync(user, await json(req)));
 const proOrThrow = (user) => { if (!proActive(subOf(user))) throw fail(402, 'Нужна подписка Про'); };
 route('GET', /^\/api\/kv\/([a-z]+)$/, ({ user, m }) => {
   if (!COLLS.has(m[1])) throw fail(404, 'Нет такого раздела');
@@ -449,16 +451,23 @@ route('GET', /^\/api\/kv\/([a-z]+)$/, ({ user, m }) => {
 route('PUT', /^\/api\/kv\/([a-z]+)\/([A-Za-z0-9_-]{1,64})$/, async ({ req, user, m }) => {
   const coll = m[1]; if (!COLLS.has(coll)) throw fail(404, 'Нет такого раздела');
   const raw = await readBody(req, 8e6); let data; try { data = JSON.parse(raw.toString('utf8')); } catch { throw fail(400, 'Неверный запрос'); }
+  if (LIBRARY.has(coll)) {
+    if (!data || typeof data !== 'object') throw fail(400, 'Неверный запрос');
+    if (raw.length > 4000) throw fail(413, 'Слишком длинная запись');
+    return library.legacyWrite(user, coll, m[2], data);
+  }
   const exists = q('SELECT size FROM kv WHERE user = ? AND coll = ? AND id = ?').get(user, coll, m[2]);
   // новое в Материалы и шаблоны — только с Про; переименовать, переложить и удалить можно всегда
-  if (!FREE_COLLS.has(coll) && !exists) proOrThrow(user);
-  if (FREE_COLLS.has(coll) && raw.length > 4000) throw fail(413, 'Слишком длинная запись');
-  if (FREE_COLLS.has(coll) && !exists && q('SELECT COUNT(*) AS n FROM kv WHERE user = ? AND coll = ?').get(user, coll).n >= 2000) throw fail(413, 'Слишком много записей');
-  if (!FREE_COLLS.has(coll)) { const me = meJson(user); if (me.used - (exists ? exists.size : 0) + raw.length > QUOTA) throw fail(413, 'Место в Материалах закончилось'); }
-  q('INSERT OR REPLACE INTO kv (user, coll, id, data, size, t) VALUES (?,?,?,?,?,?)').run(user, coll, m[2], raw.toString('utf8'), FREE_COLLS.has(coll) ? 0 : raw.length, +data.t || now());
+  if (!exists) proOrThrow(user);
+  const me = meJson(user); if (me.used - (exists ? exists.size : 0) + raw.length > QUOTA) throw fail(413, 'Место в Материалах закончилось');
+  q('INSERT OR REPLACE INTO kv (user, coll, id, data, size, t) VALUES (?,?,?,?,?,?)').run(user, coll, m[2], raw.toString('utf8'), raw.length, +data.t || now());
   return { ok: true };
 });
-route('DELETE', /^\/api\/kv\/([a-z]+)\/([A-Za-z0-9_-]{1,64})$/, ({ user, m }) => { q('DELETE FROM kv WHERE user = ? AND coll = ? AND id = ?').run(user, m[1], m[2]); return { ok: true }; });
+route('DELETE', /^\/api\/kv\/([a-z]+)\/([A-Za-z0-9_-]{1,64})$/, ({ user, m }) => {
+  if (LIBRARY.has(m[1])) return library.legacyWrite(user, m[1], m[2], null);
+  q('DELETE FROM kv WHERE user = ? AND coll = ? AND id = ?').run(user, m[1], m[2]);
+  return { ok: true };
+});
 // облако: файлы Материалов
 const blobPath = (user, id) => path.join(DATA, 'blobs', String(user), id);
 route('PUT', /^\/api\/blob\/([A-Za-z0-9_-]{1,64})$/, async ({ req, user, m }) => {

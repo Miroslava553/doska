@@ -1,0 +1,434 @@
+#start.flight {
+  --ink:#091336;
+  --blue:#2449f6;
+  display:flex;
+  align-items:stretch;
+  flex-direction:column;
+  padding:0;
+  background:radial-gradient(#dce5ff .85px,transparent 1px) center top / 21px 21px white;
+  color:var(--ink);
+  font-family:"Segoe UI",system-ui,sans-serif;
+  isolation:isolate;
+}
+.flight .home-top {
+  position:relative;
+  flex:none;
+  height:auto;
+  padding:clamp(14px,2.4vh,30px) 4%;
+  gap:12px;
+  background:transparent;
+  border:none;
+  backdrop-filter:none;
+}
+.flight .home-brand {font-size:clamp(24px,2.55vw,42px);letter-spacing:-.035em;font-weight:700}
+.flight .am-mark.sm {width:1.26em;height:1.26em;border-radius:26%;box-shadow:0 4px 11px #2546ff20}
+.flight .home-top button,.flight-actions button,.flight-modal .flight-submit {
+  display:inline-flex;align-items:center;justify-content:center;gap:.45em;
+  font:650 clamp(15px,1.18vw,21px)/1.15 "Segoe UI",system-ui,sans-serif;
+  height:2.6em;padding:0 1.05em;border:1px solid #d5daeb;border-radius:.64em;
+  color:var(--ink);background:white;cursor:pointer;white-space:nowrap;
+}
+.flight .home-top .acc-btn {border-radius:50%;width:2.6em;padding:0;border:0}
+.flight .home-top .acc-ctl {margin-left:auto}
+.flight .home-top .my-boards {margin-left:clamp(6px,1.3vw,26px);background:#e5ebff;border-color:#d6deff;color:#173bbe}
+.flight .home-top .acc-login {background:var(--ink);color:white;border-color:transparent}
+.flight .my-boards svg,.flight-actions svg {width:1.35em;height:1.35em;stroke-width:2}
+.flight .home-top button:hover,.flight-actions button:hover,.flight-modal button:hover {filter:brightness(.95)}
+.flight button:focus-visible,.flight input:focus-visible {outline:3px solid #6084ff;outline-offset:3px}
+.flight-main {flex:1;display:flex;flex-direction:column;position:relative;min-height:min-content}
+.flight-intro {position:relative;text-align:center;padding:clamp(12px,5vh,80px) 12px 0;pointer-events:none}
+.flight-intro h1 {margin:0 auto;width:95%;white-space:nowrap;color:var(--ink);font-size:min(6.7vw,12vh,132px);line-height:1.09;letter-spacing:-.028em;font-weight:700}
+.flight-intro .motto-end span {color:var(--blue)}
+.flight-intro p {margin:1.8vh auto 4vh;font-size:clamp(18px,2.25vw,40px);font-weight:500;line-height:1.23;letter-spacing:-.03em}
+.flight-actions {display:flex;justify-content:center;gap:12px}
+.flight-actions button {pointer-events:auto;font-size:clamp(17px,1.65vw,31px);border-color:#c3cae0;box-shadow:0 2px 3px #15265208;min-height:48px}
+.flight-actions button:first-child,.flight-modal .flight-submit {background:var(--blue);border-color:transparent;color:white}
+.flight-art {
+  position:absolute;z-index:-1;bottom:0;left:50%;transform:translateX(-50%);
+  width:min(100%,170vh);aspect-ratio:1672/941;
+  background:url(flight-v1.png) center/100% 100% no-repeat;
+  clip-path:polygon(0 41%,25% 41%,25% 50%,74% 50%,74% 35%,100% 35%,100% 100%,71% 100%,71% 87%,30% 87%,30% 100%,0 100%);
+  mask-image:linear-gradient(black 80%,transparent 87%),linear-gradient(to right,black 28%,transparent 30%,transparent 71%,black 79%);
+  pointer-events:none;
+}
+.flight-main::before {content:"";order:1;flex:1;min-height:178px}
+.flight-tools {
+  order:2;position:relative;align-self:center;display:grid;align-items:stretch;
+  grid-template-columns:repeat(5,1fr) .26fr 1fr 1fr;
+  width:min(calc(100% - 24px),clamp(370px,36.55vw,640px));
+  aspect-ratio:612/84;min-height:50px;
+  box-sizing:border-box;
+  margin:12px auto max(24px,env(safe-area-inset-bottom));
+  color:#0e1749;
+}
+.flight-tools .sketch-frame {
+  position:absolute;inset:0;width:100%;height:100%;
+  fill:none;overflow:visible;pointer-events:none;
+}
+.flight-tools button {
+  position:relative;display:grid;place-items:center;
+  border:0;background:transparent;color:inherit;min-width:0;
+  padding:0;cursor:pointer;touch-action:manipulation;
+  border-radius:35%;-webkit-tap-highlight-color:transparent;
+}
+.flight-tools button svg {
+  grid-area:1/1;width:63%;height:auto;overflow:visible;pointer-events:none;
+  fill:none;stroke:currentColor;stroke-width:3;stroke-linecap:round;stroke-linejoin:round;
+}
+.flight-tools .sketch-mark,.flight-tools .rays {transform-box:fill-box;transform-origin:center}
+.flight-tools .fine {stroke-width:1.2;opacity:.65}
+.flight-tools .sketch-divider {position:relative;width:6px;height:66%;margin:auto;fill:none;stroke:#182262;stroke-width:2;stroke-linecap:round}
+.flight-tools :is(.shading,.rays,.swatch-ring) {opacity:0}
+.flight-tools .shading {stroke:none;transform-origin:0 50%}
+.flight-tools .rays {stroke:#ff7912;stroke-width:3.3}
+.flight-tools .swatch-ring {stroke-width:2.6}
+.flight-tools [aria-pressed=true] {color:var(--blue)}
+.flight-tools [aria-pressed=true] .swatch-ring {opacity:1}
+.flight-tools [aria-pressed=true] .shading {opacity:.35}
+.flight-tools :is([data-tool=pen],[data-tool=eraser],[data-tool=select]) .sketch-mark path:first-child {fill:white}
+.flight-tools [data-tool=select] svg {width:60%}
+.flight-tools [data-tool=text] svg {width:62%}
+.flight-tools [data-group=color] svg {width:61%}
+@media (hover:hover) {
+  .flight-tools button[aria-pressed=false]:hover .shading {opacity:.22}
+  .flight-tools button[aria-pressed=false]:hover .swatch-ring {opacity:.36}
+}
+@media(prefers-reduced-motion:no-preference) {
+  .flight-tools button:active svg {transform:scale(.91)}
+  .flight-tools [aria-pressed=true] .sketch-mark {animation:flight-hop .44s ease-out}
+  .flight-tools [aria-pressed=true] .shading {animation:flight-shade .3s ease-out}
+  .flight-tools [aria-pressed=true] .rays {animation:flight-rays .52s ease-out}
+  @keyframes flight-hop {
+    0% {transform:scale(.89)}
+    34% {transform:translateY(-16%) rotate(-9deg) scale(1.08)}
+    64% {transform:translateY(3%) rotate(4deg) scale(.98)}
+    83% {transform:translateY(-3%) rotate(-1deg)}
+    100% {transform:none}
+  }
+  @keyframes flight-shade {from {clip-path:inset(0 100% 0 0)} to {clip-path:inset(0)}}
+  @keyframes flight-rays {
+    0%,12% {transform:translate(5px,5px) scale(.3);opacity:0}
+    30%,65% {transform:none;opacity:1}
+    100% {transform:translate(-3px,-4px);opacity:0}
+  }
+}
+
+.flight-modal {width:min(440px,94vw);max-height:85dvh;margin:auto;padding:24px;border:1px solid #dae1f6;border-radius:20px;box-shadow:0 18px 70px #15265222;color:var(--ink);overflow:auto}
+.flight-modal::backdrop {background:#101b403b;backdrop-filter:blur(4px)}
+.flight-close {position:absolute;top:14px;right:14px;font-size:24px;background:#f2f5fc;border:none;border-radius:50%;height:34px;width:34px;cursor:pointer;color:var(--ink)}
+.flight-modal h2{margin:0 38px 20px 0;font-size:23px}
+.flight-modal input{width:100%;font-size:16px}
+.flight-modal .err {margin:10px 0}
+.flight-modal .flight-submit {width:100%;min-height:44px}
+.flight-modal .inp {min-height:46px}
+.flight-modal .inp:focus-visible {outline:none;box-shadow:0 0 0 3px #2546ff1a}
+.flight-modal .err:empty {min-height:0;margin:16px 0}
+@media(max-width:850px) {
+  .flight-art {width:100%;bottom:7%}
+  .flight-intro h1{font-size:8vw;width:100%}
+}
+@media(max-width:850px) and (min-height:601px), (max-width:539px) {
+  .flight-intro .motto-end {display:block;width:max-content;margin:auto}
+}
+@media(max-width:650px) {
+  .flight .home-top{gap:7px;padding:15px 12px}
+  .flight .home-brand{font-size:22px;gap:5px}
+  .flight .home-top button{font-size:13px;padding:0 10px;height:36px}
+  .flight .home-top .acc-ctl{gap:6px}
+  .flight .home-top .pro-pill{width:36px;font-size:0;padding:0;border-radius:10px}
+  .flight .pro-pill .pp-dot{width:8px;height:8px;top:1px;right:1px}
+  .flight-intro{padding:clamp(10px,4vh,40px) 10px 0}
+  .flight-intro h1{font-size:clamp(36px,12vw,65px);line-height:1.08}
+  .flight-intro p{font-size:clamp(17px,4.9vw,22px);max-width:23ch;margin:16px auto 22px;text-wrap:balance}
+  .flight-actions {gap:7px}
+  .flight-actions button{font-size:clamp(14px,3.8vw,18px);padding:0 9px;min-height:46px}
+  .flight-art{width:min(175%,108vh);left:13%;bottom:18%}
+  .flight-main {overflow:hidden;flex-shrink:0}
+}
+@media(min-width:761px) and (min-height:601px) {
+  .flight .flight-art {bottom:max(0px,calc(clamp(93px,5.1vw + 30px,117px) - min(4.7vw,8vh)))}
+}
+@media(max-width:760px) {
+  .flight .flight-art {bottom:13%}
+  .flight-main::before {min-height:110px}
+}
+@media(min-width:540px) and (max-width:650px) and (min-height:601px){
+  .flight .flight-art {width:100%;left:50%;bottom:10%}
+  .flight-intro h1 {font-size:min(10vw,8vh)}
+  .flight-intro p {max-width:none;font-size:19px}
+}
+@media(max-width:539px) { .flight .flight-art {bottom:15%} }
+@media(max-width:539px) and (max-height:620px){
+  .flight .flight-art {width:min(175%,87vh)}
+  .flight-intro {padding-top:2vh}
+  .flight-intro h1 {font-size:min(12vw,7vh)}
+  .flight-intro p {margin:10px auto 14px}
+}
+/* A landscape phone has to keep its drawing controls within reach. */
+@media(min-width:540px) and (max-height:600px){
+  .flight .home-top {padding:8px 3%}
+  .flight .home-top button {font-size:14px;height:34px}
+  .flight .home-brand {font-size:21px}
+  .flight-intro {padding-top:1.5vh}
+  .flight-intro h1 {font-size:min(6.7vw,10vh)}
+  .flight-intro p {font-size:clamp(15px,3.8vh,19px);margin:1vh auto 2.4vh;max-width:none}
+  .flight-actions button {min-height:38px;font-size:15px}
+  .flight-main::before {min-height:60px}
+  .flight .flight-art {width:min(100%,calc(205vh - 350px));left:50%;bottom:56px}
+  .flight .flight-tools {margin:4px auto max(13px,env(safe-area-inset-bottom))}
+}
+@media(max-width:390px) {
+  .flight .home-top{gap:5px;padding-inline:8px}
+  .flight .home-top button{padding-inline:7px}
+  .flight .home-top .my-boards{margin-left:4px;gap:4px}
+  .flight .home-brand{font-size:19px}
+}
+@media(max-width:345px) {
+  .flight .my-boards svg {display:none}
+}
+
+/* Library — the header stays put while the notebook grid scrolls. */
+#start.flight.browsing {justify-content:flex-start;overflow:hidden}
+.library {
+  flex:1;min-height:0;overflow:auto;overscroll-behavior:contain;
+  padding:clamp(12px,4vh,62px) max(4%,calc(50% - 565px)) 40px;
+}
+.library-title,.library-controls,.library button:is(.bf-add,.new-board),.find-board {
+  display:flex;align-items:center;gap:12px;
+}
+.library-title,.library-controls {justify-content:space-between}
+.library-title h1 {
+  position:relative;font-size:clamp(32px,3.8vw,52px);font-weight:730;
+  letter-spacing:-.04em;margin:0;line-height:1.15;outline:none;
+}
+.library-title h1 svg {
+  position:absolute;top:-.13em;right:-.62em;width:.6em;
+  stroke:#ff7b12;stroke-width:3.4;stroke-linecap:round;
+}
+.library button:is(.bf-add,.new-board),.find-board {
+  flex:none;justify-content:center;gap:8px;white-space:nowrap;
+  height:46px;padding:0 16px;border:1px solid #d2dbf3;
+  border-radius:14px;background:white;color:var(--ink);
+  font-size:16px;font-weight:600;
+}
+.library button.new-board {background:var(--blue);color:white;border-color:transparent}
+.library button.new-board svg,.library .bf-add .ic,.library .bf-add .ic svg,.find-board svg {
+  width:22px;height:22px;flex:none;stroke-width:2;
+}
+.library-controls {margin:30px 0 20px}
+.library .bf-add.pro-locked::after {position:static;font-size:12px;padding:4px 7px}
+.library .find-board {flex:1;min-width:0;justify-content:flex-start;max-width:480px}
+.find-board svg {fill:none;stroke:#7482a6;stroke-linecap:round}
+.find-board input {width:100%;min-width:0;height:100%;background:none;border:none;font-weight:400;padding:0}
+.find-board input::placeholder {color:#687694}
+.find-board:focus-within {box-shadow:0 0 0 3px #2546ff1a;border-color:#5174ff}
+.flight .find-board input:focus-visible {outline:none}
+.library .start-card {width:100%;box-shadow:none;background:none;padding:0;gap:0}
+
+.library .bf-row {padding:4px;margin:0 0 16px -4px;gap:8px}
+.library .bf-chip {height:38px;font-size:15px;padding-inline:16px}
+.library .blist {
+  display:grid;grid-template-columns:repeat(auto-fill,minmax(min(312px,100%),1fr));
+  gap:18px;max-height:none;overflow:visible;margin:0;
+}
+.library .brow {
+  position:relative;border:1px solid #d9e0f3;background:#fff;
+  border-radius:21px;box-shadow:0 4px 0 #edf1ff,0 6px 18px #16285807;
+}
+.library .brow:hover,.library .brow:focus-within {border-color:#9cafff;box-shadow:0 4px 0 #dce5ff,0 10px 24px #172f9e10}
+.library .bopen {align-self:stretch;padding:18px 20px;gap:4px;border-radius:inherit}
+.library .bmeta {margin-top:auto}
+.library-controls:has(input:disabled) {justify-content:flex-end}
+.find-board:has(input:disabled) {display:none}
+.library:has(.empty-list) .empty-list {padding-top:clamp(34px,14vh,165px)}
+.library .stamp {
+  width:54px;height:54px;margin-bottom:10px;padding:8px;flex:none;
+  color:#2549ee;background:#e5ebff;border-radius:16px;
+  stroke:currentColor;fill:none;stroke-width:2.4;stroke-linejoin:round;stroke-linecap:round;
+}
+.library .stamp-1 {background:#f0e9ff;color:#7340da}
+.library .stamp-2 {background:#daf6ed;color:#0a8271}
+.library .stamp-3 {background:#fff0d9;color:#db6005}
+.library .stamp-4 {background:#dcf4ff;color:#057dad}
+.library .stamp-5 {background:#ffe5ef;color:#d73672}
+.library .bname {font-size:20px;letter-spacing:-.02em;color:var(--ink);font-weight:650;font-style:normal;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;white-space:normal;overflow-wrap:anywhere}
+.library .bname.empty {color:#4b5977}
+.library .bmeta {font:500 13px/1.5 "Segoe UI",system-ui,sans-serif;color:#66718d;max-width:100%;flex-wrap:wrap}
+.library .bfold {max-width:100%;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;font-size:12px}
+.library :is(.bmove,.bdel) {
+  position:absolute;top:15px;right:13px;width:40px;height:40px;
+  display:grid;place-items:center;opacity:1;color:#667699;border-radius:12px;padding:0;
+}
+.library .bmove {right:57px}
+.library .bmove .ic,.library .brow :is(.bmove,.bdel) svg {width:21px;height:21px}
+.library .bmove:hover,.library .bf-add:hover {color:var(--blue);background:#edf1ff}
+.library .bdel:hover {background:#fff0ec;color:#bf3525}
+.library .blist>.small,.library .no-matches {
+  display:grid;place-items:center;grid-column:1/-1;text-align:center;
+  color:#58678a;font-size:18px;padding:10vh 15px;text-wrap:balance;
+}
+.library .empty-list .stamp {height:90px;width:90px;padding:14px;border-radius:28px;transform:rotate(-8deg);margin:0 auto 24px}
+@media(max-width:650px) {
+  .library {padding:18px 14px 36px}
+  .library-title h1 {font-size:clamp(22px,6.6vw,32px)}
+  .library button:is(.bf-add,.new-board) {gap:5px;padding:0 10px;height:42px;font-size:14px;border-radius:12px}
+  .library-controls {margin:22px 0 16px;gap:8px}
+  .library button.bf-add {font-size:0;gap:0;height:46px;min-width:46px}
+  .library .bf-add.pro-locked::after {margin-left:4px;padding:3px 4px;font-size:10px}
+  .library .find-board {padding:0 10px;gap:5px}
+  .library .blist {gap:12px}
+  .library .brow {border-radius:16px}
+  .library .bopen {padding:14px 12px;gap:5px}
+  .library .stamp:not(.empty-list .stamp) {width:40px;height:40px;padding:5px;border-radius:11px;margin:0 0 3px}
+  .library :is(.bmove,.bdel) {top:10px}
+  .library .bname {font-size:18px}
+  .library .bmeta {font-size:12px}
+}
+@media(max-width:355px) {
+  .library-title h1 svg,.library .new-board svg {display:none}
+  .library .find-board input {font-size:14px}
+}
+
+/* Keep undo in reach without covering the last row or the sketch toolbar. */
+#start.flight,body:has(#start.flight) > :is(.am-back,.modal) {bottom:var(--undo-space,0px)}
+.flight-modal {max-height:calc(95dvh - var(--undo-space,0px));bottom:var(--undo-space,0px)}
+.flight-undo {
+  z-index:120;bottom:max(10px,env(safe-area-inset-bottom));width:min(510px,96vw);
+  max-height:36dvh;overflow:auto;pointer-events:auto;overscroll-behavior:contain;
+  padding:4px 6px;gap:5px;
+}
+.flight-undo:empty {display:none}
+.flight-undo .undo-bar {
+  background:#101c49;color:white;border-radius:16px;gap:10px;width:100%;flex:none;
+  box-shadow:none;padding:8px 9px 8px 14px;
+}
+.flight-undo .undo-bar.out {pointer-events:none;visibility:hidden}
+.flight-undo .undo-text {flex:1;min-width:0;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow-wrap:anywhere;overflow:hidden}
+.flight-undo .undo-btn:focus-visible {outline:2px solid white;outline-offset:2px}
+@media(max-width:450px) {
+  .flight-undo .undo-bar {gap:7px;padding:8px 9px;font-size:13px}
+  .flight-undo .undo-btn {min-height:42px;padding-inline:9px}
+}
+.flight-undo .undo-btn {min-height:38px;color:#183bbe;border-radius:10px;flex:none}
+.flight-undo .undo-ring {background:conic-gradient(#ffa55b var(--p,100%),#56618b 0)}
+.flight-undo .undo-ring::before {background:#101c49}
+.flight-undo .undo-num {color:white}
+@media (prefers-reduced-motion:no-preference) {
+  .flight button:not(.flight-tools button),.flight-undo button {transition:scale .18s ease,background-color .2s,box-shadow .2s}
+  .flight button:not(.flight-tools button,.bopen):active,.flight-undo button:active {scale:.95}
+  .flight :is(.home-top,.flight-actions,.library,.flight-modal) button:not(.bopen):hover {box-shadow:0 4px 12px #203cad17}
+  .flight :is(.home-top,.flight-actions,.library) button:is(:hover,:focus-visible) svg {animation:paper-lift .45s ease-out}
+  .flight :is(.flight-actions button:first-child,.new-board):is(:hover,:focus-visible) svg {animation:plus-spin .45s ease-out}
+  .flight :is(.acc-login,.flight-close,.flight-submit,.bf-chip):hover,.flight-undo button:hover {animation:soft-hop .38s ease-out}
+  .library,.flight-modal[open] form {animation:unfold .26s ease-out}
+  @keyframes paper-lift {35%{transform:translateY(-3px) rotate(-12deg)} 70%{transform:rotate(6deg)}}
+  @keyframes plus-spin {to{transform:rotate(180deg)}}
+  @keyframes soft-hop {40%{translate:0 -3px} 75%{translate:0 1px}}
+  @keyframes unfold {from{opacity:0;translate:0 9px}}
+}
+@media (prefers-reduced-motion:reduce) {
+  .flight-undo :is(.undo-bar,.undo-ring) {animation:none;transition:none}
+}
+
+/* Creating a board unfolds in place, keeping the lesson a single Enter away. */
+.flight-naming {
+  pointer-events:auto;width:min(560px,100%);margin:0 auto;text-align:left;
+  --line-height:clamp(50px,4.2vw,68px);
+}
+.library .flight-naming {margin:22px 0 0;--line-height:52px}
+.name-line {
+  display:flex;align-items:center;padding:5px 6px 5px 16px;gap:8px;
+  background:white;border:1px solid #c8d3f9;border-radius:18px;
+  box-shadow:0 6px 20px #192e8610;
+}
+.name-line:focus-within {border-color:#5576ff;box-shadow:0 0 0 4px #2449f610,0 6px 18px #192e8610}
+.name-line svg {width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;flex:none}
+.name-line > svg {color:var(--blue)}
+.name-line input {flex:1;min-width:0;background:none;border:0;font:500 clamp(16px,1.4vw,20px)/1.3 "Segoe UI",system-ui,sans-serif}
+.flight .name-line input:focus-visible {outline:none}
+.name-line button {display:flex;align-items:center;justify-content:center;gap:6px;border:0;border-radius:12px;height:calc(var(--line-height) - 10px);min-height:42px}
+.name-next {background:var(--blue);color:white;font-size:17px;font-weight:650;padding:0 16px}
+.name-next:hover {background:#1239ea}
+.name-cancel {background:transparent;color:#576687;width:40px}
+.name-cancel:hover {background:#eff3ff}
+.name-hint {display:flex;gap:8px;justify-content:space-between;margin:9px 10px 0;color:#526184;font-size:14px;overflow-wrap:anywhere}
+.name-count {flex:none;font-variant-numeric:tabular-nums}
+.folder-strip {display:flex;min-width:0;align-items:center;gap:6px;margin-bottom:16px}
+.library .folder-strip .bf-row {margin:0;min-width:0}
+.library .bf-chip.on {background:#e8edff;color:#173bbe;border-color:#94a9ff}
+.folder-more {flex:none;width:40px;height:38px;letter-spacing:1px;border:1px solid #d2dbf3;background:white;color:#264591;border-radius:14px}
+.folder-more:hover {background:#e9eeff}
+body:has(.flight) .bf-menu {border-radius:16px;max-height:calc(90dvh - var(--undo-space,0px));max-width:min(340px,96vw)}
+body:has(.flight) .bf-menu .mi {min-height:42px;align-items:center}
+body:has(.flight) .bf-menu .mi-l {overflow-wrap:anywhere;white-space:normal}
+body:has(.flight) .bf-menu .ic {flex:none}
+body:has(.flight) .small-dialog {border-radius:20px;padding:22px;color:#091336;overflow-wrap:anywhere;max-height:calc(95dvh - var(--undo-space,0px));overflow:auto}
+body:has(.flight) .small-dialog :is(.inp,.btn) {border-radius:11px;min-height:42px;font-size:16px}
+.folder-warning {font-size:14px;color:#b72632}
+.folder-warning:empty {display:none}
+.flight-modal p {font-size:16px;color:#4b5977}
+@media(max-width:520px) {
+  .name-line {gap:4px;padding-inline:10px 4px}
+  .name-next {font-size:15px;padding-inline:12px}
+  .name-line .name-next svg {display:none}
+  .name-hint {font-size:13px}
+  .library .bf-add {width:auto}
+  .library .library-controls .bf-add {font-size:13px;gap:4px}
+  .library .find-board {padding-inline:7px}
+}
+@media(max-width:390px) {
+  .name-line>svg {display:none}
+  .library .library-controls .bf-add {font-size:0;gap:0}
+  .library-controls:has(input:disabled) .bf-add {font-size:14px;gap:5px}
+}
+@media(prefers-reduced-motion:no-preference) {
+  .flight-naming .name-line {animation:open-line .36s cubic-bezier(.15,.83,.3,1)}
+  .flight-naming .name-line>svg {animation:pen-nod .48s ease-out}
+  .name-hint {animation:unfold .25s .12s both}
+  .name-next:hover svg {translate:3px 0;transition:translate .2s}
+  @keyframes open-line {from{opacity:0;transform:translateY(-5px) scale(.91)} 68%{transform:translateY(1px) scale(1.012)}}
+  @keyframes pen-nod {0%{transform:rotate(-30deg)}55%{transform:rotate(12deg)}}
+}
+
+.flight .home-top .pro-pill.on {background:#e5ebff;color:#173bbe}
+.flight .home-top .pro-pill.trial.soon {background:#fff4e6;color:#99400c}
+.flight .home-top .acc-btn {background:transparent}
+.flight-footer,.flight-footer .legal,.flight-personal {display:flex;align-items:center;justify-content:center;flex-wrap:wrap;gap:4px 12px}
+.flight-footer {padding:0 12px max(8px,env(safe-area-inset-bottom));flex:none}
+.flight-footer .legal {margin:0}
+.flight-footer .legal span {display:none}
+.flight-footer button,.flight-footer .legal a {border:none;background:white;color:#586588;border-radius:8px;font:500 13px/1.3 "Segoe UI",sans-serif;padding:5px 7px;text-decoration:none}
+.flight-footer :is(button,a):hover {color:#173bbe;background:#edf2ff;text-decoration:none}
+.flight .flight-tools {margin-bottom:18px}
+.flight-personal {font-size:14px;color:#465474;margin:28px auto 0}
+.flight-personal input {width:min(220px,100%);font-size:16px}
+.library .login-hint {margin:18px 0}
+.library .tpl-btn {height:44px;min-width:42px}
+.library [role=status] {color:#92400e;padding:4px 0 12px}
+.flight .find-board input {box-shadow:none}
+@media(max-width:650px){
+  .flight .home-top .pro-pill {gap:0;min-width:36px}
+  .flight .pro-pill :is(.pp-long,.pp-short) {display:none}
+  .flight-footer,.flight-footer .legal {gap:0 3px}
+  .flight-footer button,.flight-footer .legal a {font-size:12px;padding:4px}
+  .flight .home-top .acc-btn {width:34px}
+  .library .login-hint {flex-wrap:wrap}
+  .library .lh-t {flex-basis:75%}
+}
+@media(max-height:550px){
+  .flight.browsing .flight-footer {display:none}
+  .flight .flight-main {flex-shrink:0}
+}
+
+/* On short screens let the footer scroll below the first screen. */
+@media(max-width:539px) and (max-height:740px) {
+  .flight .flight-main {min-height:max(490px,calc(100vh - 66px))}
+  .flight .flight-art {bottom:13%}
+}
+@media(min-width:540px) and (max-height:600px) {
+  .flight .flight-main {min-height:max(332px,calc(100vh - 50px))}
+  .flight .flight-art {bottom:47px}
+}
+@media(min-width:651px) and (max-height:810px) and (min-aspect-ratio:5/3) {
+  .flight .flight-art {width:min(100%,160vh)}
+}

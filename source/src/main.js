@@ -12,13 +12,15 @@ import { insertInk } from './live-ink.js';
 import { enablePenScrolling } from './pen-scroll.js';
 import { StrokeBuilder, oneEuro } from './pen.js';
 import { penCursor, eraserCursor, rotateCursor, selectCursor, resizeCursor, moveCursor, vertexCursor } from './cursors.js';
+import { mountHome } from './home.js';
 import { ICONS } from './icons.js';
 import { releaseFor } from './changelog.js';
 import { FIGS, figIcon, figPrims, WAVE_KINDS, figFillable } from './figs.js';
 // что можно закрасить: прямоугольник, эллипс, замкнутый многоугольник, плоские фигуры и тела из меню фигур
 const fillableItem = (i) => i.type === 'rect' || i.type === 'ellipse' || (i.type === 'poly' && i.closed) || (i.type === 'fig' && figFillable(i));
 const isFilled = (i) => !!i.fill && fillableItem(i);
-import { SERVER, api, syncRecent, pushBoard, dropBoard, putBoardFolder, dropBoardFolder, boardSync } from './cloud.js';
+import { SERVER, api, pushBoard, boardSync } from './cloud.js';
+import { librarySync, selectLibrary } from './library.js';
 import { ACCOUNTS, account, isPro, openPro, openLogin, requirePro, proTag, accountControls, onAccount, inCloud, ownedBoards, PLAN } from './account.js';
 import { materialsPanel } from './materials.js';
 import { startReplay } from './replay.js';
@@ -128,26 +130,40 @@ if (!prefs.v9) { prefs.steady = Math.max(prefs.steady ?? 0, 0.85); prefs.v9 = 1;
 const me = { id: uid(), get name() { return prefs.name || 'Без имени'; }, get color() { return prefs.color; } };
 
 // ============ свои диалоги вместо системных prompt/confirm ============
-function uiDialog({ title, text, input, value = '', placeholder = '', maxlength = 60, ok = 'Готово', cancel = 'Отмена', danger = false, readonlyText = null, icon = null, extra = null }) {
+function uiDialog({ title, text, input, validate, value = '', placeholder = '', maxlength = 60, ok = 'Готово', cancel = 'Отмена', danger = false, readonlyText = null, icon = null, extra = null }) {
   return new Promise((resolve) => {
     const inp = input ? el('input', { class: 'inp', value, placeholder, maxlength }) : null;
     const ro = readonlyText != null ? el('textarea', { class: 'inp mono small', rows: 3, readonly: true }, readonlyText) : null;
     let okBtn;
+    const warning = validate ? el('div', {class:'folder-warning',role:'alert'}) : null;
+    const check = () => {
+      if (!validate) return true;
+      const name = inp.value.trim();
+      warning.textContent = validate(name);
+      okBtn.disabled = !name || !!warning.textContent;
+      return !okBtn.disabled;
+    };
+    const confirmInput = () => { if (check()) done(inp ? inp.value.trim() : true); };
     const done = (v) => { m.remove(); document.querySelector('.why-pop')?.remove(); window.removeEventListener('keydown', onKey, true); resolve(v); };
     const onKey = (e) => {
       const wp = document.querySelector('.why-pop');
       if (e.key === 'Escape' && wp) { e.preventDefault(); e.stopImmediatePropagation(); wp.remove(); }
       else if (e.key === 'Escape') { e.preventDefault(); e.stopImmediatePropagation(); done(null); }
-      else if (e.key === 'Enter' && document.activeElement !== ro) { e.preventDefault(); e.stopImmediatePropagation(); done(inp ? inp.value.trim() : true); }
+      else if (e.key === 'Enter' && !e.isComposing && document.activeElement !== ro && !e.target.closest?.('button')) { e.preventDefault(); e.stopImmediatePropagation(); confirmInput(); }
     };
     const m = el('div', { class: 'modal', onpointerdown: (e) => { if (e.target === m) done(null); } },
       el('div', { class: 'panel dialog small-dialog' + (icon ? ' with-icon' : '') },
         icon ? el('div', { class: 'dlg-icon' + (danger ? ' danger' : ''), html: ICONS[icon] || '' }) : null,
         el('div', { class: 'dialog-h' }, el('b', {}, title)),
-        text ? el('div', { class: 'muted' }, text) : null, extra, inp, ro,
+        text ? el('div', { class: 'muted' }, text) : null, extra, inp, warning, ro,
         el('div', { class: 'row end' },
           cancel ? el('button', { class: 'btn', onclick: () => done(null) }, cancel) : null,
-          okBtn = el('button', { class: 'btn ' + (danger ? 'danger' : 'primary'), onclick: () => done(inp ? inp.value.trim() : true) }, ok))));
+          okBtn = el('button', { class: 'btn ' + (danger ? 'danger' : 'primary'), onclick: confirmInput }, ok))));
+    if (validate) {
+      inp.setAttribute('aria-label', 'Название папки');
+      inp.addEventListener('input',check);
+      check();
+    }
     window.addEventListener('keydown', onKey, true);
     document.body.append(m);
     setTimeout(() => { if (inp) { inp.focus(); inp.select(); } else if (ro) { ro.focus(); ro.select(); } else okBtn?.focus(); }, 0);
@@ -260,7 +276,7 @@ function feedbackDialog(kind = 'idea') {
     const text = ta.value.trim();
     if (text.length < 3) { err.textContent = 'Напишите хотя бы пару слов'; ta.focus(); return; }
     send.disabled = true; err.textContent = '';
-    const info = `${navigator.userAgent} · экран ${innerWidth}×${innerHeight} · ${location.hash ? 'доска' : 'главная'}`;
+    const info = `${navigator.userAgent} · экран ${innerWidth}×${innerHeight} · ${roomFromHash() ? 'доска' : 'главная'}`;
     try { if (SERVER) await api('POST', '/feedback', { kind, text, contact: mailIn.value.trim(), info }); else await new Promise((r) => setTimeout(r, 400)); }
     catch (e) { send.disabled = false; err.textContent = e.message; return; }
     const cm = mailIn.value.trim().toLowerCase(); if (/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(cm)) LS.set('fbMails', [cm, ...(LS.get('fbMails', []) || []).filter((x) => x !== cm)].slice(0, 3));
@@ -276,6 +292,7 @@ function feedbackDialog(kind = 'idea') {
   document.body.append(m); setTimeout(() => ta.focus(), 30);
 }
 let room = roomFromHash();
+if (SERVER) selectLibrary(LS,account()?.email);
 enablePenScrolling();
 const standaloneDemo = document.documentElement.hasAttribute('data-board-demo');
 
@@ -309,22 +326,47 @@ if (importTok && /^[A-Za-z0-9_-]{20,40}$/.test(importTok)) {
   importMoved(importTok).finally(() => location.replace(location.pathname + location.hash));
 } else if (!room) showStart(); else startBoard(room);
 
+function syncLibrary(render, status) {
+  return librarySync(LS, {
+    email: () => account()?.email,
+    request: body => api('POST','/library/sync',body,{timeout:12000}),
+    render, status
+  });
+}
+
 function showStart() {
+  const fullHome = SERVER && !standaloneDemo;
   const nameIn = el('input', { class: 'inp', placeholder: 'Ваше имя', value: prefs.name, maxlength: 30, autocomplete: 'off', spellcheck: 'false', title: 'Отображается у собеседника рядом с вашим курсором' });
   const titleIn = el('input', { class: 'inp', placeholder: 'Название новой доски', maxlength: 40, autocomplete: 'off' });
   const codeIn = el('input', { class: 'inp', placeholder: 'Код или ссылка на доску', autocomplete: 'off', spellcheck: 'false' });
   const err = el('div', { class: 'err' });
   const saveName = () => { prefs.name = nameIn.value.trim() || prefs.name; savePrefs(); };
+  nameIn.addEventListener('change',saveName);
   const open = (code) => { saveName(); location.hash = 'r=' + code; location.reload(); };
-  const create = (tpl = null) => {
-    const code = newRoomCode(); const t = (titleIn.value.trim() || (tpl ? tpl.name : '')).slice(0, 40);
+  const create = (tpl = null, title = titleIn.value) => {
+    const code = newRoomCode(); const t = (title.trim() || (tpl ? tpl.name : '')).slice(0, 40);
     if (t) LS.set('pendingTitle:' + code, t);
     if (tpl) LS.set('pendingTpl:' + code, tpl.id); // доска из шаблона: содержимое добавится при первом открытии
     LS.set('created:' + code, 1); // доску создали здесь — первый лист можно заводить сразу
     const recent = LS.get('recent', []); recent.unshift({ room: code, t: Date.now(), title: t }); LS.set('recent', recent);
+    if (fullHome) {
+      const folder = currentFolder();
+      if (location.hash === '#boards' && folder) {
+        LS.set('bfolderOf',{...folderOf(),[code]:folder.id});
+        library.edit('move',code,{folder:folder.id});
+      } else {
+        LS.set('bfolderCur','');
+      }
+    }
     open(code);
   };
-  const join = () => { const c = normalizeCode(codeIn.value); if (!c) { err.textContent = codeIn.value.trim() ? 'Неверный код. Формат: XXXX-XXXX-XXXX' : 'Вставьте код или ссылку на доску'; codeIn.focus(); } else open(c); };
+  const joinBoard = value => {
+    const code = normalizeCode(value);
+    if (!code) return value.trim() ? 'Неверный код. Формат: XXXX-XXXX-XXXX' : 'Вставьте код или ссылку на доску';
+    open(code);
+    return '';
+  };
+  const join = () => { err.textContent = joinBoard(codeIn.value); if (err.textContent) codeIn.focus(); };
   titleIn.addEventListener('keydown', (e) => { if (e.key === 'Enter') create(); });
   codeIn.addEventListener('keydown', (e) => { if (e.key === 'Enter') join(); });
 
@@ -335,6 +377,11 @@ function showStart() {
   let curFolder = LS.get('bfolderCur', '');
   const bfolders = () => LS.get('bfolders', []);
   const folderOf = () => LS.get('bfolderOf', {});
+  const syncStatus = el('div', { class:'small muted', role:'status', hidden:true });
+  const library = SERVER && syncLibrary(renderList, message => {
+    syncStatus.textContent = message;
+    syncStatus.hidden = !message;
+  });
   const foldersRow = el('div', { class: 'bf-row' });
   // папок много — ряд листается колесом мыши, а по краям видно, что дальше есть ещё
   const rowEdges = () => { const r = foldersRow; r.classList.toggle('more-l', r.scrollLeft > 2); r.classList.toggle('more-r', r.scrollLeft + r.clientWidth < r.scrollWidth - 2); };
@@ -342,24 +389,46 @@ function showStart() {
   foldersRow.addEventListener('scroll', rowEdges); new ResizeObserver(rowEdges).observe(foldersRow);
   // папки для досок входят в Про
   const foldersLocked = () => ACCOUNTS && !isPro();
-  async function newBoardFolder() {
+  const currentFolder = () => !foldersLocked() && bfolders().find(f => f.id === curFolder);
+  const normalizeFolder = s => s.trim().normalize().toLocaleLowerCase('ru');
+  const validateFolder = id => name => {
+    const key = normalizeFolder(name);
+    return ['все','без папки'].includes(key) ||
+      bfolders().some(f => f.id !== id && normalizeFolder(f.name) === key)
+      ? 'Это название уже занято' : '';
+  };
+  async function newBoardFolder(moveRoom = '') {
     if (foldersLocked()) { openPro({ feature: 'folders' }); return; }
-    const n = await uiDialog({ title: 'Новая папка', input: true, placeholder: 'Например: Петя, 9 класс', maxlength: 30, ok: 'Создать' });
-    if (!n) return;
-    const f = { id: uid(), name: n.slice(0, 30) }; LS.set('bfolders', [...bfolders(), f]); curFolder = f.id; LS.set('bfolderCur', curFolder); renderList();
-    if (SERVER && account()) putBoardFolder(f);
+    const openedBy = account()?.email;
+    const n = await uiDialog({ title: 'Новая папка', input: true, validate: validateFolder(), placeholder: 'Например: Петя, 9 класс', maxlength: 30, ok: 'Создать' });
+    if (!n || foldersLocked() || account()?.email !== openedBy) return;
+    const f = { id: uid(), name: n.slice(0, 30) };
+    LS.set('bfolders', [...bfolders(), f]);
+    curFolder = f.id; LS.set('bfolderCur', curFolder);
+    if (moveRoom) LS.set('bfolderOf',{...folderOf(),[moveRoom]:f.id});
+    search.value = '';
+    renderList();
+    if (library) library.edit('create',f.id,{name:f.name});
+    if (library && moveRoom) library.edit('move',moveRoom,{folder:f.id});
   }
   function moveMenu(r, anchor) {
     document.querySelector('.bf-menu')?.remove();
     if (foldersLocked()) { openPro({ feature: 'folders' }); return; }
     const close = () => { m.remove(); document.removeEventListener('pointerdown', out, true); };
     const out = (e) => { if (!m.contains(e.target) && e.target !== anchor) close(); };
+    const openedBy = account()?.email;
     const map = folderOf(); const curF = map[r.room] || '';
-    const set = (id) => { const mm = folderOf(); if (id) mm[r.room] = id; else delete mm[r.room]; LS.set('bfolderOf', mm); close(); renderList(); if (SERVER && account()) pushBoard(r, id).catch(() => {}); };
+    const set = (id) => {
+      if (openedBy !== account()?.email || foldersLocked() || (id && !bfolders().some(f => f.id === id))) return close();
+      const mm = folderOf();
+      if (id) mm[r.room] = id; else delete mm[r.room];
+      LS.set('bfolderOf', mm); close(); renderList();
+      if (library) library.edit('move',r.room,{folder:id});
+    };
     const m = el('div', { class: 'pop panel bf-menu' }, el('div', { class: 'mh' }, 'Переложить в папку'),
       ...bfolders().map((f) => el('button', { class: 'mi' + (curF === f.id ? ' on' : ''), onclick: () => set(f.id) }, el('span', { class: 'mi-l' }, el('span', { class: 'ic', html: ICONS.folder }), f.name))),
       curF ? el('button', { class: 'mi', onclick: () => set('') }, el('span', { class: 'mi-l' }, el('span', { class: 'ic', html: ICONS.boards }), 'Без папки')) : null,
-      el('button', { class: 'mi', onclick: () => { close(); newBoardFolder(); } }, el('span', { class: 'mi-l' }, el('span', { class: 'ic', html: ICONS.folderPlus }), 'Новая папка…')));
+      el('button', { class: 'mi', onclick: () => { close(); newBoardFolder(r.room); } }, el('span', { class: 'mi-l' }, el('span', { class: 'ic', html: ICONS.folderPlus }), 'Новая папка…')));
     document.body.append(m);
     const ar = anchor.getBoundingClientRect(), mr = m.getBoundingClientRect();
     m.style.left = Math.round(Math.min(ar.right - mr.width, innerWidth - mr.width - 8)) + 'px';
@@ -367,17 +436,27 @@ function showStart() {
     setTimeout(() => document.addEventListener('pointerdown', out, true), 0);
   }
   function folderMenu(f, anchor) {
+    const openedBy = account()?.email;
+    const unchanged = () => openedBy === account()?.email && bfolders().some(x => x.id === f.id && x.name === f.name);
     document.querySelector('.bf-menu')?.remove();
     const close = () => { m.remove(); document.removeEventListener('pointerdown', out, true); };
     const out = (e) => { if (!m.contains(e.target)) close(); };
     const m = el('div', { class: 'pop panel bf-menu' },
-      el('button', { class: 'mi', onclick: async () => { close(); const n = await uiDialog({ title: 'Название папки', input: true, value: f.name, maxlength: 30, ok: 'Сохранить' }); if (n) { LS.set('bfolders', bfolders().map((x) => x.id === f.id ? { ...x, name: n.slice(0, 30) } : x)); renderList(); if (SERVER && account()) putBoardFolder({ ...f, name: n.slice(0, 30) }); } } }, el('span', { class: 'mi-l' }, el('span', { class: 'ic', html: ICONS.text }), 'Переименовать')),
+      el('button', { class: 'mi', onclick: async () => {
+        close();
+        const name = await uiDialog({ title:'Название папки', input:true, validate:validateFolder(f.id), value:f.name, maxlength:30, ok:'Сохранить' });
+        if (!name || name === f.name || !unchanged()) return;
+        LS.set('bfolders',bfolders().map(x => x.id === f.id ? {...x,name} : x));
+        renderList();
+        if (library) library.edit('rename',f.id,{name});
+      } }, el('span', { class: 'mi-l' }, el('span', { class: 'ic', html: ICONS.text }), 'Переименовать')),
       el('button', { class: 'mi danger', onclick: async () => {
         close();
         if (!await uiDialog({ title: `Удалить папку «${f.name}»?`, text: 'Доски не удалятся — они просто будут без папки.', ok: 'Удалить', danger: true, icon: 'trash' })) return;
+        if (!unchanged()) return;
         const moved = Object.keys(folderOf()).filter((k) => folderOf()[k] === f.id);
         LS.set('bfolders', bfolders().filter((x) => x.id !== f.id)); const mm = folderOf(); for (const k of Object.keys(mm)) if (mm[k] === f.id) delete mm[k]; LS.set('bfolderOf', mm); renderList();
-        if (SERVER && account()) { dropBoardFolder(f.id); for (const room of moved) { const r = LS.get('recent', []).find((x) => x.room === room); if (r) pushBoard(r, '').catch(() => {}); } }
+        if (library) library.edit('delete',f.id,{},moved);
       } }, el('span', { class: 'mi-l' }, el('span', { class: 'ic', html: ICONS.trash }), 'Удалить папку')));
     document.body.append(m);
     const ar = anchor.getBoundingClientRect(); m.style.left = Math.round(Math.min(ar.left, innerWidth - m.offsetWidth - 8)) + 'px'; m.style.top = Math.round(ar.bottom + 6) + 'px';
@@ -386,7 +465,10 @@ function showStart() {
   function renderFolders() {
     foldersRow.innerHTML = '';
     const fl = bfolders();
-    if (!fl.some((f) => f.id === curFolder)) curFolder = '';
+    if (curFolder && !fl.some((f) => f.id === curFolder)) {
+      if (LS.get('bfolderCur','') === curFolder) LS.set('bfolderCur','');
+      curFolder = '';
+    }
     if (fl.length) foldersRow.append(el('button', { class: 'bf-chip' + (curFolder ? '' : ' on'), onclick: () => { curFolder = ''; LS.set('bfolderCur', ''); renderList(); } }, 'Все'));
     for (const f of fl) {
       const c = el('button', { class: 'bf-chip' + (curFolder === f.id ? ' on' : ''), title: f.name.length > 18 ? f.name : null, onclick: () => { curFolder = f.id; LS.set('bfolderCur', f.id); renderList(); } }, f.name);
@@ -404,10 +486,11 @@ function showStart() {
   function renderList() {
     const all = LS.get('recent', []);
     const q = search.value.trim().toLowerCase();
+    const compact = q.replace(/[\s-]/g,'');
     renderFolders();
-    newFolderBtn.hidden = !all.length; newFolderBtn.classList.toggle('pro-locked', foldersLocked());
+    newFolderBtn.hidden = !fullHome && !all.length; newFolderBtn.classList.toggle('pro-locked', foldersLocked());
     const fmap = folderOf();
-    const rows = all.filter((r) => !hiddenRooms.has(r.room) && (!q || (r.title || '').toLowerCase().includes(q) || r.room.includes(q)) && (!curFolder || fmap[r.room] === curFolder));
+    const rows = all.filter((r) => !hiddenRooms.has(r.room) && (!q || (r.title || '').toLowerCase().includes(q) || r.room.includes(q) || (compact && r.room.replaceAll('-','').includes(compact))) && (!curFolder || fmap[r.room] === curFolder));
     listBox.innerHTML = '';
     if (!all.length) { listBox.append(el('div', { class: 'small muted empty-list' }, 'Досок пока нет')); return; }
     for (const r of rows) {
@@ -420,14 +503,17 @@ function showStart() {
           el('span', { class: 'bname' + (r.title ? '' : ' empty') }, r.title || 'Без названия'),
           el('span', { class: 'bmeta' }, cloud, r.room.toUpperCase() + ' · ' + new Date(r.t).toLocaleDateString('ru-RU'), fname ? el('span', { class: 'bfold' }, fname) : null)),
         mv,
-        el('button', { class: 'bdel', title: 'Удалить доску с этого компьютера (у собеседника копия останется)', onclick: () => {
+        el('button', { class: 'bdel', title: account() ? 'Удалить с устройства и из списка моих досок в аккаунте' : 'Удалить с этого устройства', onclick: () => {
+          const deletedBy = account()?.email;
           hiddenRooms.add(r.room); renderList();
           undoBar(`Доска «${r.title || 'Без названия'}» удалена`, () => {
+            if (deletedBy !== account()?.email) { hiddenRooms.delete(r.room); renderList(); return; }
             try { indexedDB.deleteDatabase('doska-' + r.room); } catch {}
             forgetHistory(r.room);
             for (const k of ['views:', 'lastPage:', 'unsaved:', 'hwDone:']) localStorage.removeItem('doska:' + k + r.room);
+            const mm = folderOf(); delete mm[r.room]; LS.set('bfolderOf',mm);
             LS.set('recent', LS.get('recent', []).filter((x) => x.room !== r.room)); hiddenRooms.delete(r.room); renderList();
-            if (SERVER && account()) dropBoard(r.room);
+            if (library) library.edit('forget',r.room);
           }, () => { hiddenRooms.delete(r.room); renderList(); });
         } }, '×')));
     }
@@ -469,7 +555,9 @@ function showStart() {
     el('button', { class: 'lh-go', onclick: () => openLogin() }, 'Войти'),
     el('button', { class: 'lh-x', title: 'Скрыть', onclick: () => { LS.set('loginHintOff', 1); paintHint(); } }, '×'));
   const paintHint = () => { hint.hidden = !ACCOUNTS || !!account() || LS.get('loginHintOff', 0) || !LS.get('recent', []).length; };
-  const card = el('div', { class: 'start-card' },
+  const card = fullHome
+    ? el('div', {class:'start-card'},syncStatus,foldersRow,listBox)
+    : el('div', { class: 'start-card' },
     // на сайте без верхней панели название Lodl стоит в заголовке карточки
     el('div', { class: 'start-head' }, el('h1', {}, 'Доска для занятий')),
     nameIn,
@@ -477,21 +565,57 @@ function showStart() {
     el('div', { class: 'srow' }, codeIn, el('button', { class: 'btn', onclick: join }, 'Подключиться')),
     err,
     el('div', { class: 'mh2 bl-head' }, el('span', {}, 'Мои доски'), newFolderBtn),
+    syncStatus,
     foldersRow,
     LS.get('recent', []).length > 6 ? search : null,
     listBox,
   );
   renderList(); paintHint();
   // после входа список досок объединяется со списком в аккаунте
-  const cloudList = () => { if (SERVER && account()) syncRecent(LS).then((ch) => { if (ch && card.isConnected) renderList(); }).catch(() => {}); };
-  cloudList();
-  let wasIn = !!account();
-  const off = onAccount(() => { if (!card.isConnected) { off(); return; } renderList(); paintHint(); if (!!account() !== wasIn) { wasIn = !!account(); cloudList(); paintTpl(); } });
+  let owner = account()?.email;
+  if (library) {
+    const refresh = () => { if (!document.hidden && card.isConnected) library.sync(); };
+    library.sync();
+    window.addEventListener('online',refresh);
+    document.addEventListener('visibilitychange',refresh);
+    window.addEventListener('storage',e => {
+      if (['doska:bfolders','doska:bfolderOf','doska:recent'].includes(e.key)) renderList();
+    });
+    setInterval(refresh,30000);
+  }
+  const off = onAccount(() => {
+    if (!card.isConnected) { off(); return; }
+    if (account()?.email !== owner) {
+      owner = account()?.email;
+      if (library) selectLibrary(LS,owner);
+      curFolder = LS.get('bfolderCur','');
+      search.value = '';
+      hiddenRooms.clear();
+      syncStatus.hidden = true;
+      if (library) library.sync();
+      paintTpl();
+    }
+    renderList(); paintHint();
+  });
   const top = el('header', { class: 'home-top' },
     el('div', { class: 'home-brand' }, el('span', { class: 'am-mark sm', html: '<svg viewBox="0 0 64 64"><path d="M14 16h36a5 5 0 0 1 5 5v19a5 5 0 0 1-5 5H28l-9 8v-8h-5a5 5 0 0 1-5-5V21a5 5 0 0 1 5-5z" fill="#fff"/><path d="M18 35c4-9 8-9 11-2s7 6 11-4" fill="none" stroke="#4263eb" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/><circle cx="45.5" cy="25" r="3.2" fill="#ff922b"/></svg>' }), 'Lodl'),
     accountControls());
   // условия, реквизиты и политика: их проверяет платёжный сервис, и они нужны покупателям
   const legal = el('div', { class: 'legal' }, el('a', { href: 'terms.html#prices', target: '_blank', rel: 'noopener' }, 'Lodl Про: 199 ₽ в месяц или 1 990 ₽ в год'), el('span', {}, '·'), el('a', { href: 'terms.html', target: '_blank', rel: 'noopener' }, 'Условия и реквизиты'), el('span', {}, '·'), el('a', { href: 'privacy.html', target: '_blank', rel: 'noopener' }, 'Политика конфиденциальности'));
+  if (fullHome) {
+    const home = el('div', {id:'start',class:'with-top'},top);
+    document.body.append(home);
+    mountHome({
+      home, card, hint, legal, nameIn, tplBtn, search, folderButton:newFolderBtn, currentFolder,
+      showFolderMenu: anchor => {
+        const f = bfolders().find(f => f.id === curFolder);
+        if (f) folderMenu(f,anchor);
+      },
+      createBoard: title => create(null,title), joinBoard,
+      feedback: () => feedbackDialog(),
+    });
+    return;
+  }
   const fbk = feedbackCard();
   document.body.append(el('div', { id: 'start', class: 'with-top' }, top, el('div', { class: 'home-row' }, el('div', { class: 'start-col' }, hint, card, legal), fbk)));
   floatFeedback(fbk, card.parentElement);
@@ -598,7 +722,15 @@ function startBoard(room) {
   const recent = prev.filter((r) => r.room !== room);
   recent.unshift({ room, t: Date.now(), title: old?.title || LS.get('pendingTitle:' + room, '') || '' });
   LS.set('recent', recent.slice(0, SERVER ? 200 : 20));
-  if (SERVER && account()) pushBoard(recent[0], LS.get('bfolderOf', {})[room]).catch(() => {});
+  if (SERVER && account()) {
+    pushBoard(recent[0], true).catch(() => {});
+    // A navigation can cancel the request that placed a new lesson in its folder.
+    if (!standaloneDemo && LS.get('library:'+account().email,null)?.edits?.length) {
+      const pending = syncLibrary(() => {}, () => {});
+      pending.sync();
+      window.addEventListener('online',pending.sync);
+    }
+  }
   navigator.storage?.persist?.();
 
   const doc = new Y.Doc();
@@ -4940,7 +5072,13 @@ function startBoard(room) {
     titleAction.setAttribute('aria-label', t ? 'Переименовать доску «' + t + '»' : 'Назвать доску');
     document.title = t ? t + ' · Lodl' : 'Lodl · онлайн-доска для занятий';
     const recent = LS.get('recent', []); const r = recent.find((x) => x.room === room);
-    if (r && r.title !== t) { r.title = t; LS.set('recent', recent); if (SERVER && account()) pushBoard(r, LS.get('bfolderOf', {})[room]).catch(() => {}); }
+    if (r && r.title !== t && yMeta.has('title')) {
+      // The server rejects stale visits. A rename must be newer than the visit.
+      r.title = t;
+      r.t = Math.max(Date.now(), (r.t || 0) + 1);
+      LS.set('recent', recent);
+      if (SERVER && account()) pushBoard(r).catch(() => {});
+    }
   }
   function editTitle(anchor = titleBtn) {
     titleTip.hidden = true;
@@ -5058,7 +5196,7 @@ function startBoard(room) {
   const followBtn = el('button', { class: 'tbtn', title: 'Смотреть туда же, куда собеседник — Shift+F', onclick: () => toggleFollow() }, icon('eye'));
   const summonBtn = el('button', { class: 'tbtn', title: 'Позвать собеседника к себе — Shift+S', onclick: () => summon() }, icon('summon'));
   const zoomBtn = el('button', { class: 'zoom', title: 'Показать всё (Shift+1)', onclick: fitContent });
-  const exitBtn = el('button', { class: 'tbtn', title: 'К списку досок (всё уже сохранено)', onclick: () => { location.hash = 'home'; location.reload(); } }, icon('exit'));
+  const exitBtn = el('button', { class: 'tbtn', 'aria-label': 'К списку досок', title: 'К списку досок (всё уже сохранено)', onclick: () => { location.hash = SERVER && !standaloneDemo ? 'boards' : 'home'; location.reload(); } }, icon('exit'));
   // Ссылка для собеседника: одна кнопка — ссылка на эту доску уже в буфере, остаётся вставить в мессенджер
   const shareLink = () => location.protocol.startsWith('http') ? location.origin + location.pathname + '#r=' + room : null;
   const shareBtn = el('button', { class: 'tbtn', title: 'Скопировать ссылку на доску для собеседника', onclick: () => {
