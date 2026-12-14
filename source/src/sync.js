@@ -3,8 +3,11 @@
 import * as Y from 'yjs';
 import { Peer } from 'peerjs';
 
-const T_SV = 1, T_UPDATE = 2, T_CHUNK = 3;
+const T_SV = 1, T_UPDATE = 2, T_CHUNK = 3, T_WINDOW = 4;
 const CHUNK = 15000;
+// Browser bufferedAmount excludes the OS, router and the recipient's link.
+// Bound the bytes ahead of the live pen all the way to the other browser.
+const WINDOW = 4;
 
 export const ICE_SERVERS = [
   { urls: 'stun:stun.l.google.com:19302' },
@@ -22,34 +25,87 @@ class Link {
   constructor(hub, pipe, kind) {
     this.hub = hub; this.pipe = pipe; this.kind = kind; this.alive = true;
     this.chunks = new Map();
+    this.bulk = [];
+    this.inFlight = new Map();
+    this.completed = new Set();
+    // BroadcastChannel multiplexes several senders onto the same Link.
+    this.transferId = Math.floor(Math.random() * 0x100000000);
     this.remote = null; // hello собеседника
     this.lastRx = Date.now(); this.pings = false; this.remoteHidden = false; // проверка «жив ли канал»
     pipe.onmessage = (d) => { this.lastRx = Date.now(); this.receive(d); };
     pipe.onclose = () => this.closed();
   }
   start() {
-    this.sendBin(T_SV, Y.encodeStateVector(this.hub.doc));
     this.sendJSON(this.hub.helloMsg());
+    this.sendBin(T_SV, Y.encodeStateVector(this.hub.doc));
   }
   sendBin(type, payload) {
     if (!this.alive) return;
     const msg = concat(Uint8Array.of(type), payload);
     try {
       if (msg.length <= CHUNK) { this.pipe.send(msg); return; }
-      const id = (Math.random() * 0xffffffff) >>> 0;
+      const id = ++this.transferId >>> 0;
       const total = Math.ceil(msg.length / CHUNK);
-      for (let i = 0; i < total; i++) {
-        const head = new Uint8Array(9);
-        const dv = new DataView(head.buffer);
-        head[0] = T_CHUNK; dv.setUint32(1, id); dv.setUint16(5, i); dv.setUint16(7, total);
-        this.pipe.send(concat(head, msg.subarray(i * CHUNK, (i + 1) * CHUNK)));
+      if (this.kind !== 'tab' && this.remote?.chunkWindow) {
+        this.bulk.push({ id, total, msg, next: 0 });
+        this.pump();
+        return;
       }
+      for (let i = 0; i < total; i++) this.sendChunk(T_CHUNK, {id, total, msg}, i);
     } catch (e) { console.warn('send failed', e); }
   }
+  sendChunk(type, {id, total, msg}, i) {
+    const head = new Uint8Array(9), dv = new DataView(head.buffer);
+    head[0] = type;
+    dv.setUint32(1, id); dv.setUint16(5, i); dv.setUint16(7, total);
+    this.pipe.send(concat(head, msg.subarray(i * CHUNK, (i + 1) * CHUNK)));
+  }
+  pump() {
+    while (this.alive && this.bulk.length && this.inFlight.size < WINDOW) {
+      const job = this.bulk[0], i = job.next++;
+      if (job.next === job.total) this.bulk.shift();
+      const key = job.id + ':' + i;
+      // Recover two consecutive losses without waiting for the periodic sync.
+      // Release the slot even if the acknowledgement itself never makes it.
+      let retries = 0;
+      const retry = () => {
+        if (!this.alive || !this.inFlight.has(key)) return;
+        if (retries++ === 2) { this.ack(key); return; }
+        this.inFlight.set(key, setTimeout(retry, 1500));
+        try { this.sendChunk(T_WINDOW, job, i); } catch { this.close(); }
+      };
+      this.inFlight.set(key, setTimeout(retry, 1500));
+      this.sendChunk(T_WINDOW, job, i);
+    }
+  }
+  ack(key) {
+    if (!this.inFlight.has(key)) return;
+    clearTimeout(this.inFlight.get(key));
+    this.inFlight.delete(key);
+    try { this.pump(); } catch { this.close(); }
+  }
   sendJSON(o) { if (this.alive) try { this.pipe.send(JSON.stringify(o)); } catch (e) { console.warn(e); } }
+  requestState(sv) {
+    clearTimeout(this.stateTimer);
+    if (!this.alive) return;
+    // Pending small edits may depend on an image still arriving. Only defer
+    // this route, not requests on other connections.
+    for (const [id,c] of this.chunks) {
+      const age = Date.now() - c.t;
+      if (age > 60000) this.chunks.delete(id);
+      if (age < 4000) {
+        this.stateTimer = setTimeout(() => this.requestState(), 500);
+        return;
+      }
+    }
+    this.sendBin(T_SV, sv || Y.encodeStateVector(this.hub.doc));
+  }
   receive(d) {
+    if (!this.alive) return;
     if (typeof d === 'string') {
       let o; try { o = JSON.parse(d); } catch { return; }
+      if (!o || typeof o !== 'object') return;
+      if (o.t === 'chunkAck') { this.ack(o.key); return; }
       if (o.t === 'ping') { this.pings = true; this.remoteHidden = !!o.hid; return; }
       if (o.t === 'hello') { this.remote = o; this.hub.emitStatus(); }
       // Indexed ink is safe on every route. Never wait for the first route
@@ -65,16 +121,23 @@ class Link {
     }
     const u8 = d instanceof Uint8Array ? d : new Uint8Array(d);
     const type = u8[0];
-    if (type === T_CHUNK) {
+    if (type === T_CHUNK || type === T_WINDOW) {
+      if (u8.length <= 9) return;
       const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
       const id = dv.getUint32(1), i = dv.getUint16(5), total = dv.getUint16(7);
+      if (i >= total) return;
       let c = this.chunks.get(id);
+      if (c && c.parts.length !== total) return;
+      if (type === T_WINDOW) this.sendJSON({ t: 'chunkAck', key: id + ':' + i });
+      if (this.completed.has(id)) return;
       if (!c) { c = { parts: new Array(total), got: 0 }; this.chunks.set(id, c); }
       if (!c.parts[i]) { c.parts[i] = u8.slice(9); c.got++; }
       c.t = Date.now();
       for (const [k, v] of this.chunks) if (Date.now() - (v.t || 0) > 60000) this.chunks.delete(k); // недошедшие куски не копим
       if (c.got === total) {
         this.chunks.delete(id);
+        this.completed.add(id);
+        if (this.completed.size > 128) this.completed.delete(this.completed.values().next().value);
         const len = c.parts.reduce((s, p) => s + p.length, 0);
         const all = new Uint8Array(len); let o = 0;
         for (const p of c.parts) { all.set(p, o); o += p.length; }
@@ -86,7 +149,7 @@ class Link {
     if (type === T_SV) {
       // тот же запрос недавно уже получил ответ (большая передача ещё идёт) — не шлём всё заново
       const key = payload.join(',');
-      if (this.lastSvKey === key && Date.now() - this.lastSvAt < 5000) return;
+      if (this.lastSvKey === key && Date.now() - this.lastSvAt < (this.remote?.chunkWindow ? 120 : 5000)) return;
       this.lastSvKey = key; this.lastSvAt = Date.now();
       this.sendBin(T_UPDATE, Y.encodeStateAsUpdate(this.hub.doc, payload));
     } else if (type === T_UPDATE) {
@@ -98,6 +161,9 @@ class Link {
   closed() {
     if (!this.alive) return;
     this.alive = false;
+    clearTimeout(this.stateTimer);
+    for (const timer of this.inFlight.values()) clearTimeout(timer);
+    this.inFlight.clear(); this.bulk.length = 0; this.chunks.clear();
     this.hub.links.delete(this);
     if (this.remote && !this.hub.aliveFor(this.remote.id)) this.hub.onEphemeral({ t: 'bye', id: this.remote.id }, this);
     this.hub.emitStatus();
@@ -124,12 +190,10 @@ export class Hub {
       const now = Date.now();
       const resumed = now - lastTick > 5000;
       lastTick = now;
-      const r = this.relay;
-      if (r?.ws?.readyState === 1 && r.heartbeat) {
-        if (hid || resumed) r.lastAck = now;
-        if (now - r.lastAck > 20000) r.ws.close();
-        else if (now - r.lastCheck >= 5000) { r.ws.send('ping'); r.lastCheck = now; }
-      }
+      if (resumed && !hid) this.wake();
+      if (!hid) this.probeRelay();
+      if (now - (this.lastPeerPing || 0) < 1900 && !resumed) return;
+      this.lastPeerPing = now;
       for (const l of [...this.links]) {
         if (!l.alive || l.kind === 'tab') continue;
         l.sendJSON({ t: 'ping', hid });
@@ -138,17 +202,39 @@ export class Hub {
           l.close();
         }
       }
-    }, 2000);
+    }, 500);
     if (typeof window !== 'undefined') {
       const wake = () => this.wake();
       window.addEventListener('online', wake);
+      window.addEventListener('pageshow', e => { if (e.persisted) wake(); });
       document.addEventListener('visibilitychange', () => { if (!document.hidden) wake(); });
+    }
+  }
+  probeRelay(force = false) {
+    const r = this.relay;
+    if (r?.ws?.readyState !== 1 || !r.heartbeat || this.stopped) return;
+    const now = Date.now(), writing = now - r.lastInk < 4500;
+    const slow = !force && !!r.waitingSince && now - r.waitingSince >= 1500;
+    if (slow !== r.slow) { r.slow = slow; this.emitStatus(); }
+    // Incoming ink alone says nothing about whether our uplink still works.
+    if (!force && r.waitingSince && now - r.waitingSince >= (writing ? 2500 : 5000)) {
+      r.restart();
+      return;
+    }
+    if (force || now - r.lastCheck >= (writing ? 750 : r.pipes.size ? 2000 : 6000)) {
+      if (force || !r.waitingSince) r.waitingSince = now;
+      r.lastCheck = now;
+      try { r.ws.send('ping'); } catch { r.restart(); }
     }
   }
   // Интернет вернулся или вкладку снова открыли: если прямой связи нет — пробуем сразу, не ждём таймера
   wake() {
-    if (!this.room || this.stopped) return;
-    if (this.relay && (!this.relay.ws || this.relay.ws.readyState > 1)) this.connectRelay();
+    if (this.stopped) return;
+    if (this.relay && !this.relay.ws) this.connectRelay();
+    else if (this.relay?.ws?.readyState > 1) this.relay.restart();
+    else this.probeRelay(true);
+    this.resync(80);
+    if (!this.room) return;
     if (this.rtcAvailable === false) return;
     if ([...this.links].some((l) => l.alive && l.kind === 'peer')) return;
     clearTimeout(this.retryTimer); this.tryHost();
@@ -156,7 +242,7 @@ export class Hub {
   on(ev, f) { this.listeners[ev].push(f); }
   onEphemeral(o, link) { for (const f of this.listeners.ephemeral) f(o, link); }
   emitStatus() { for (const f of this.listeners.status) f(this.status()); }
-  helloMsg() { return { t: 'hello', id: this.me.id, name: this.me.name, color: this.me.color, indexedInk: true }; }
+  helloMsg() { return { t: 'hello', id: this.me.id, name: this.me.name, color: this.me.color, indexedInk: true, chunkWindow: true }; }
   // Самопроверка: каждый обменивается «что у меня есть» и получает то, чего не хватает.
   // Если какое-то сообщение потерялось (оборвалась связь посреди передачи), записи всё равно дойдут — сами, без перезахода.
   missing() { const st = this.doc.store; return !!(st.pendingStructs || st.pendingDs); }
@@ -165,7 +251,7 @@ export class Hub {
     this.resyncT = setTimeout(() => {
       this.resyncT = 0;
       const sv = Y.encodeStateVector(this.doc);
-      for (const l of this.links) if (l.alive && l.kind !== 'tab') l.sendBin(T_SV, sv);
+      for (const l of this.links) if (l.alive && l.kind !== 'tab') l.requestState(sv);
     }, delay);
   }
   isPrimary(link) {
@@ -181,9 +267,14 @@ export class Hub {
     let nostrOpen = 0, nostrTotal = 0;
     try { const socks = this.getRelaySockets ? this.getRelaySockets() : {}; for (const ws of Object.values(socks)) { nostrTotal++; if (ws && ws.readyState === 1) nostrOpen++; } } catch {}
     const relayOpen = !!(this.relay && this.relay.ws && this.relay.ws.readyState === 1);
-    return { peers: [...seen.values()], tabs, peerState: this.peerState, peerError: this.peerError, nostrOpen, nostrTotal, relayOpen, startedAt: this.startedAt || 0, online: !!this.startedAt };
+    const delayed = !!this.relay?.slow && [...seen.values()].some(p => p.via.every(v => v === 'relay'));
+    return { peers: [...seen.values()], delayed, tabs, peerState: this.peerState, peerError: this.peerError, nostrOpen, nostrTotal, relayOpen, startedAt: this.startedAt || 0, online: !!this.startedAt };
   }
   broadcast(o) {
+    if (this.relay && (o.t === 'live' || o.t === 'inkSync')) {
+      this.relay.lastInk = Date.now();
+      if (o.from === 0) this.probeRelay();
+    }
     const ordered = ['cur', 'pv', 'summon', 'view', 'inkHead'].includes(o.t);
     const s = JSON.stringify(ordered ? { ...o, sender: this.me.id, seq: ++this.seq } : o);
     for (const l of this.links) if (l.alive) try { l.pipe.send(s); } catch {}
@@ -238,8 +329,8 @@ export class Hub {
     try { ws = new WebSocket(location.origin.replace(/^http/, 'ws') + '/api/relay?room=' + R.hex); } catch { this.retryRelay(); return; }
     ws.binaryType = 'arraybuffer';
     R.ws = ws;
-    R.heartbeat = false;
-    const opening = setTimeout(() => { if (ws.readyState === 0) ws.close(); }, 12000);
+    R.heartbeat = false; R.slow = false;
+    const opening = setTimeout(() => { if (R.ws === ws) R.restart(); }, 12000);
     const enc = new TextEncoder(), dec = new TextDecoder();
     const inChain = new Map(); // расшифровка асинхронная — держим порядок кусков от каждого участника
     const drop = (pid) => { const pp = R.pipes.get(pid); R.pipes.delete(pid); inChain.delete(pid); pp?.onclose?.(); };
@@ -283,14 +374,21 @@ export class Hub {
       pipe.link = this.addPipe(pipe, 'relay');
       return pipe;
     };
-    ws.onopen = () => { clearTimeout(opening); R.tries = 0; this.emitStatus(); };
+    ws.onopen = () => { if (R.ws === ws) this.emitStatus(); };
     ws.onmessage = (e) => {
       if (R.ws !== ws) return;
-      R.lastAck = Date.now();
       if (typeof e.data === 'string') {
-        if (e.data === 'pong') return;
+        if (e.data === 'pong') {
+          R.waitingSince = 0;
+          if (R.slow) { R.slow = false; this.emitStatus(); }
+          return;
+        }
         let m; try { m = JSON.parse(e.data); } catch { return; }
-        if (m.t === 'hi') { R.me = m.id; R.heartbeat = !!m.heartbeat; R.lastCheck = Date.now(); for (const pid of m.peers || []) open(pid); }
+        if (m.t === 'hi') {
+          clearTimeout(opening); R.tries = 0; R.waitingSince = 0;
+          R.me = m.id; R.heartbeat = !!m.heartbeat; R.lastCheck = Date.now();
+          for (const pid of m.peers || []) open(pid);
+        }
         else if (m.t === 'join') open(m.id);
         else if (m.t === 'leave') drop(m.id);
         return;
@@ -309,13 +407,19 @@ export class Hub {
       }).catch(() => {}); // чужой ключ или испорченный кусок — молча пропускаем
       inChain.set(from, next);
     };
-    ws.onclose = () => {
+    const disconnect = () => {
       clearTimeout(opening);
       if (R.ws !== ws) return;
       R.ws = null;
       for (const pid of [...R.pipes.keys()]) drop(pid);
       this.emitStatus();
       this.retryRelay();
+    };
+    ws.onclose = disconnect;
+    // A blackholed TCP connection can take much longer to emit close.
+    R.restart = () => {
+      disconnect();
+      try { ws.close(); } catch {}
     };
     ws.onerror = () => {};
   }
@@ -373,7 +477,7 @@ export class Hub {
     return pipe;
   }
   tryHost() {
-    if (this.stopped) return;
+    if (this.stopped || [...this.links].some(l => l.kind === 'peer' && l.alive)) return;
     this.peer?.destroy();
     this.setPeer('connecting');
     let peer;
@@ -383,9 +487,10 @@ export class Hub {
     this.openTimer = setTimeout(() => {
       if (this.peer === peer && this.peerState === 'connecting') { this.setPeer('error', 'Сервер PeerJS не отвечает'); this.retry(15000); }
     }, 12000);
-    peer.on('open', () => { clearTimeout(this.openTimer); if (this.peer === peer) this.setPeer('waiting'); });
+    peer.on('open', () => { if (this.peer === peer) { clearTimeout(this.openTimer); this.setPeer('waiting'); } });
     peer.on('connection', (conn) => {
       conn.on('open', () => {
+        if (this.peer !== peer || this.stopped) { conn.close(); return; }
         const link = this.addPipe(this.wrapConn(conn), 'peer');
         link.onclose = () => { if (this.peer === peer) this.setPeer('waiting'); };
         this.setPeer('connected');
@@ -406,9 +511,10 @@ export class Hub {
     peer.on('open', () => {
       if (this.peer !== peer) return;
       const conn = peer.connect(this.hostId(), { reliable: true, serialization: 'raw' });
-      const t = setTimeout(() => { if (!conn.open) { conn.close(); this.retry(2000); } }, 15000);
+      const t = setTimeout(() => { if (this.peer === peer && !conn.open) { conn.close(); this.retry(2000); } }, 15000);
       conn.on('open', () => {
         clearTimeout(t);
+        if (this.peer !== peer || this.stopped) { conn.close(); return; }
         const link = this.addPipe(this.wrapConn(conn), 'peer');
         this.setPeer('connected');
         link.onclose = () => { if (this.peer === peer) { this.setPeer('connecting'); this.retry(800); } };

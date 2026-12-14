@@ -770,13 +770,26 @@ function startBoard(room) {
   // ---------- кэш модели ----------
   const items = new Map();
   const remoteLive = new Map();
+  const liveEnded = new Set();
+  const waitingForInk = new Set();
+  function finishRemoteInk(id) {
+    remoteLive.delete(id);
+    waitingForInk.delete(id);
+    liveEnded.add(id);
+    if (liveEnded.size > 500) liveEnded.delete(liveEnded.values().next().value);
+  }
   let pageListCache = null, pageItemsCache = new Map();
   const shadeIds = new Set();
   function refreshItem(id) {
     const m = yItems.get(id);
-    if (!m) { items.delete(id); shadeIds.delete(id); return; }
+    if (!m) {
+      // An undo can beat both the first live packet and pen-up on another path.
+      if (items.get(id)?.type === 'stroke' || remoteLive.has(id) || waitingForInk.has(id)) finishRemoteInk(id);
+      items.delete(id); shadeIds.delete(id);
+      return;
+    }
     const it = Object.assign(m.toJSON(), { id }); items.set(id, it);
-    if (it.type === 'stroke') remoteLive.delete(id);
+    if (it.type === 'stroke' && (remoteLive.has(id) || waitingForInk.has(id))) finishRemoteInk(id);
     if (it.type === 'shade' && Array.isArray(it.cover)) shadeIds.add(id); else shadeIds.delete(id);
   }
   // шторка всегда лежит поверх того, что закрывает
@@ -794,8 +807,24 @@ function startBoard(room) {
       refreshItem(id);
       if (txn.origin === undo) { const it = items.get(id) || before; if (it) undoPages.add(it.page); }
     }
-    refitShades();
-    pageItemsCache.clear();
+    const single = changed.size === 1 && !hadBefore.size && !shadeIds.size
+      ? items.get(changed.values().next().value) : null;
+    const stroke = single?.type === 'stroke' ? single : null;
+    if (stroke) {
+      // While both pens are moving we often get the same z from two writers.
+      // Keep exactly the same order as a fresh load, without sorting the board.
+      const cached = pageItemsCache.get(stroke.page);
+      if (cached) {
+        const next = cached.slice();
+        let i = next.length;
+        while (i && itemOrder(next[i - 1], stroke) > 0) i--;
+        next.splice(i, 0, stroke);
+        pageItemsCache.set(stroke.page, next);
+      }
+    } else {
+      refitShades();
+      pageItemsCache.clear();
+    }
     // собеседник закончил действие и сохранил его — его промежуточный вид больше не нужен (иначе на миг двоится)
     let pvDrop = false;
     const preview = remotePv?.get(txn.origin?.remote?.id);
@@ -817,9 +846,14 @@ function startBoard(room) {
       }
     }
     const onPage = added.filter((id) => items.get(id).page === S.page);
-    const top = pageItems().slice(-onPage.length).map((it) => it.id);
-    const simple = !pvDrop && added.length === changed.size && !S.ov && !S.hidden.size && !S.cutPv && onPage.every((id) => top.includes(id));
-    if (simple && !dirtyMain) { for (const id of added) if (items.get(id).page === S.page) pendingAppend.push(id); dirtyOver = true; if (!rafId) rafId = requestAnimationFrame(frame); }
+    const simple = !dirtyMain && !pvDrop && added.length === changed.size && !S.ov && !S.hidden.size && !S.cutPv &&
+      (!onPage.length || (stroke && !remotePv.size ? canAppendStroke(stroke) :
+        pageItems().slice(-onPage.length).every(it => changed.has(it.id))));
+    if (simple) {
+      if (onPage.length === 1) pendingAppend.push(onPage[0]);
+      else if (onPage.length) for (const it of pageItems().slice(-onPage.length)) pendingAppend.push(it.id);
+      invalidate(false);
+    }
     else invalidate();
   });
   yPages.observeDeep(() => {
@@ -836,12 +870,26 @@ function startBoard(room) {
     }
     return pageListCache;
   }
+  function itemOrder(p, q) { return p.z - q.z || (p.id < q.id ? -1 : p.id === q.id ? 0 : 1); }
+  function canAppendStroke(stroke) {
+    const list = pageItems();
+    if (list.at(-1) === stroke) return true;
+    const [x0,y0,x1,y1] = worldBox(stroke), pad = 2 / S.view.z;
+    for (let i = list.length - 1; i >= 0; i--) {
+      const above = list[i];
+      if (above === stroke) return true;
+      if (above.type !== 'stroke' || above.rot || stroke.rot) return false;
+      const [a,b,c,d] = worldBox(above);
+      if (x1 + pad >= a && x0 - pad <= c && y1 + pad >= b && y0 - pad <= d) return false;
+    }
+    return false;
+  }
   function pageItems(page = S.page) {
     let a = pageItemsCache.get(page);
     if (!a) {
       a = [];
       for (const it of items.values()) if (it.page === page) a.push(it);
-      a.sort((p, q) => p.z - q.z || (p.id < q.id ? -1 : 1));
+      a.sort(itemOrder);
       pageItemsCache.set(page, a);
     }
     return a;
@@ -1045,7 +1093,7 @@ function startBoard(room) {
 
   // ---------- эфемерное: курсоры, «живые» штрихи, лазер ----------
   const remoteCursors = new Map(); // peerId -> {x,y,page,name,color,t}
-  const liveEnded = new Set(); // линии собеседника, которые уже закончены
+  let checkInk = 0;
   setInterval(() => {
     const now = Date.now();
     // A missing final packet has no later points to expose the gap. Announce
@@ -1053,7 +1101,7 @@ function startBoard(room) {
     if (gesture?.syncInk && !liveOut) hub.broadcast({ t: 'inkHead', sid: gesture.sid, peer: me.id, rev: gesture.rev, count: gesture.sent });
     for (const [id, l] of remoteLive) if (now - l.at > 30000) { remoteLive.delete(id); invalidate(false); }
     for (const [id, c] of remoteCursors) if (now - c.at > 1800) { remoteCursors.delete(id); invalidate(false); }
-  }, 500);
+  }, 200);
   const peersById = new Map();
   hub.on('ephemeral', (o, link) => {
     switch (o.t) {
@@ -1084,7 +1132,7 @@ function startBoard(room) {
         return;
       }
       case 'inkNeed':
-        if (o.to === me.id && gesture?.sid === o.sid && Number.isSafeInteger(o.from) && o.from >= 0)
+        if (o.to === me.id && gesture?.syncInk && gesture.sid === o.sid && Number.isSafeInteger(o.from) && o.from >= 0)
           gesture.syncInk(link, o.rev === gesture.rev ? o.from : 0);
         break;
       case 'live':
@@ -1106,7 +1154,7 @@ function startBoard(room) {
             l.repairTimer = 0;
             if (remoteLive.get(o.sid) !== l || (l.runs[0].start === 0 && l.runs.length === 1)) return;
             link.sendJSON({ t: 'inkNeed', to: o.peer, sid: o.sid, rev, from: l.runs[0].start ? 0 : l.runs[0].points.length });
-          }, 250);
+          }, 80);
         }
         if (end > l.next) {
           l.next = end;
@@ -1115,9 +1163,19 @@ function startBoard(room) {
         break;
       }
       case 'liveEnd':
-        if (!o.committed || items.has(o.sid)) remoteLive.delete(o.sid);
-        liveEnded.add(o.sid);
-        if (liveEnded.size > 500) liveEnded.delete(liveEnded.values().next().value);
+        if (liveEnded.has(o.sid)) return;
+        if (!o.committed || items.has(o.sid)) finishRemoteInk(o.sid);
+        else {
+          // A fast route can deliver pen-up before the last points or the
+          // document. Keep accepting indexed points until the stroke exists.
+          waitingForInk.add(o.sid);
+          if (waitingForInk.size > 500) waitingForInk.delete(waitingForInk.values().next().value);
+          if (!checkInk) checkInk = setTimeout(() => {
+            checkInk = 0;
+            if (waitingForInk.size) hub.resync();
+            waitingForInk.clear();
+          }, 180);
+        }
         break;
       case 'view': {
         const p = peersById.get(o.id); if (p) p.view = o;
@@ -1379,17 +1437,23 @@ function startBoard(room) {
   }
   function liveSend(g, pts) {
     for (let i = 0; i < pts.length;) {
-      if (!liveOut) liveOut = inkPacket(g, g.sent, g.rev ? 'inkSync' : 'live');
+      if (!liveOut) {
+        // A little overlap repairs a lost frame without a network round trip.
+        const tail = g.tail || [];
+        liveOut = inkPacket(g, g.sent - tail.length / 3, g.rev ? 'inkSync' : 'live');
+        liveOut.pts.push(...tail);
+      }
       const count = Math.min(128 - liveOut.pts.length / 3, pts.length - i);
       packPoints(liveOut.pts, pts, i, i + count);
       g.sent += count; i += count;
+      g.tail = liveOut.pts.slice(-12);
       if (liveOut.pts.length >= 384) flushInk();
     }
-    if (liveOut && !liveTimer) liveTimer = setTimeout(flushInk, 16);
+    if (liveOut && !liveTimer) liveTimer = setTimeout(flushInk, 10);
   }
   function replaceInk(g, pts) {
     liveOut = null; // keep the existing send deadline during continuous Shift movement
-    g.rev++; g.sent = 0;
+    g.rev++; g.sent = 0; g.tail = null;
     liveSend(g, pts);
   }
   function liveEnd(g, committed = false) {
@@ -2243,6 +2307,7 @@ function startBoard(room) {
     const stopHold = () => {}; // удержание пера больше не включает выделение — можно спокойно думать, не убирая ручку
     g.end = () => {
       stopHold();
+      flushInk(); // отправить конец линии до обработки и записи в Yjs
       const pts = kind === 'dash' && !sb.isDot && !sb.straightLine ? sb.live(false).map((q) => q.slice(0, 3)) : sb.final(); // пунктир — как на экране, без пересглаживания
       let x0 = Infinity, y0 = Infinity;
       for (const q of pts) { x0 = Math.min(x0, q[0]); y0 = Math.min(y0, q[1]); }
@@ -5438,7 +5503,8 @@ function startBoard(room) {
     const peer = st.peers[0];
     let cls = 'gray', text = 'Нет подключения';
     const age = Date.now() - (st.startedAt || Date.now());
-    if (peer) { cls = 'green'; text = 'Подключено: ' + peer.name; }
+    if (st.delayed) { cls = 'yellow'; text = 'Задержка связи. Проверяем подключение…'; }
+    else if (peer) { cls = 'green'; text = 'Подключено: ' + peer.name; }
     else if (!st.online) { cls = 'gray'; text = 'Офлайн'; }
     else if (st.peerState === 'waiting' || st.nostrOpen > 0 || st.relayOpen) { cls = 'yellow'; text = 'Ожидание подключения'; }
     else if (age < 15000) { cls = 'yellow'; text = 'Подключение…'; }

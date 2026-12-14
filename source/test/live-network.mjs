@@ -1,15 +1,21 @@
-// Run after building the demo. Set CHROME_PATH when Chrome is installed elsewhere.
+// Run after node build.mjs in source/. Use the actual build, isolated from user data.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { once } from 'node:events';
-import preview from '../../demo/serve.cjs';
+import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
 
 const sleep = ms => new Promise(ok => setTimeout(ok, ms));
 const children = [], profiles = [], sockets = [], errors = [];
-const server = preview.previewServer();
+const staticDir = fileURLToPath(new URL('../dist/lodl/',import.meta.url));
+await fs.access(path.join(staticDir,'index.html'));
+const root = await fs.mkdtemp(path.join(os.tmpdir(),'lodl-live-test-'));
+Object.assign(process.env,{DATA_DIR:root,STATIC_DIR:staticDir,SITE_URL:'http://127.0.0.1',
+  SMTP_HOST:'',SMTP_USER:'',SHOP_ID:'',SECRET_KEY:''});
+const {server,db} = createRequire(import.meta.url)('../../server/index.js');
 server.listen(0, '127.0.0.1');
 await once(server, 'listening');
 const room = 'abcd-efgh-jkmn';
@@ -138,12 +144,37 @@ try {
     await p.ev('void (window.d=__doska)');
   }
   await until(async()=>await via(a,'relay') && await via(b,'relay'),'automatic relay without WebRTC');
-  await a.ev(`void d.act(()=>d.addItem({id:'bulk',type:'rect',page:d.S.page,z:8,x:0,y:0,s:1,w:4,h:4,size:2,color:'#000',note:'x'.repeat(1500000)}))`);
-  await a.mouse('mousePressed',620,540); await a.mouse('mouseMoved',750,540);
-  await until(()=>b.pixel(690,540),'live ink during document sync');
-  await a.mouse('mouseReleased',750,540,0);
-  await until(()=>b.ev("d.items.get('bulk')?.note.length===1500000"),'large document payload');
-  await until(async()=>(await strokes(b)).length===8,'all final strokes');
+  // Model an ordered bottleneck AFTER the browser send buffer drains. Each side
+  // sends 1.5 MB at 800 kB/s with 30 ms one-way latency, then begins writing.
+  const pair=[a,b];
+  await Promise.all(pair.map((p,i)=>p.ev(`{
+    const ws=d.hub.relay.ws, send=ws.send.bind(ws);
+    let flight=0;
+    ws.send=data=>{
+      flight=Math.max(performance.now(),flight)+(data.byteLength || data.length)/800;
+      setTimeout(()=>{if(ws.readyState===1) send(data)},30+flight-performance.now());
+    };
+    window.clearLimit=()=>ws.send=send;
+    d.act(()=>d.addItem({id:'bulk${i}',type:'rect',page:d.S.page,z:8,x:0,y:0,s:1,w:4,h:4,size:2,color:'#000',note:'x'.repeat(1500000)}));
+  }`)));
+  await sleep(220);
+  const t0=Date.now();
+  await Promise.all(pair.map(async(p,i)=>{
+    await p.pen('mousePressed',620,540+i*60); await p.pen('mouseMoved',750,540+i*60);
+  }));
+  await until(async()=>await b.pixel(690,540)&&await a.pixel(690,600),'simultaneous live ink during sync');
+  const busyMs=Date.now()-t0;
+  console.log({busyMs});
+  assert.ok(busyMs<650,'ink must overtake queued images');
+  await Promise.all(pair.map((p,i)=>p.pen('mouseReleased',750,540+i*60)));
+  await Promise.all(pair.map(async(p,i)=>{
+    await until(()=>p.ev("d.items.get('bulk"+(1-i)+"')?.note.length===1500000"),'large document payload',20000);
+    await p.ev("clearLimit();void 0");
+  }));
+  await until(async()=>(await strokes(a)).length===9 && (await strokes(b)).length===9,'two busy pens committed');
+  assert.deepEqual(await strokes(a),await strokes(b));
+  await b.ev('d.undo.undo()');
+  await until(async()=>(await strokes(a)).length===8 && (await strokes(b)).length===8,'undo one pen');
   // Keep the pen down longer than the old inactivity threshold. At several
   // checkpoints read a point behind the tip, outside the shared cursor dot.
   await a.pen('mousePressed',190,200);
@@ -187,6 +218,116 @@ try {
   await until(async()=>(await strokes(b)).length===9,'whole stroke erased across pen-up');
   assert.deepEqual(await strokes(a),await strokes(b));
   await a.ev("d.setTool('pen')");
+  // Hold back the moving part of a stroke until after pen-up and discard the
+  // corresponding document update once. No other edit can trigger recovery.
+  await b.ev(`{
+    const pipe=[...d.hub.links].find(l=>l.kind==='relay').pipe, rx=pipe.onmessage;
+    let tail;
+    pipe.onmessage=data=>{
+      if(typeof data==='string') {
+        const o=JSON.parse(data);
+        if(o.t==='live' && o.pts.length>3) { tail=data; return; }
+        if(o.t==='liveEnd') {
+          pipe.onmessage=rx;
+          rx(data);
+          if(tail) rx(tail);
+          window.penUpSeen=true;
+          return;
+        }
+      } else if(data[0]===2) return;
+      rx(data);
+    };
+  }`);
+  await a.pen('mousePressed',350,380); await a.pen('mouseMoved',470,380);
+  await a.pen('mouseReleased',470,380);
+  await until(()=>b.ev('!!window.penUpSeen'),'pen up arrived');
+  await until(()=>b.pixel(410,380),'late points accepted after pen-up',1000);
+  const repairMs=await until(async()=>(await strokes(b)).length===10,'last commit repair',1800);
+  // Silent one-way outage: inbound traffic continues, but the browser thinks
+  // writes succeed. Do not inject a close or trigger wake() from the test.
+  await a.ev("window.dead=d.hub.relay.ws;dead.send=()=>{};void 0");
+  await a.pen('mousePressed',400,415);await a.pen('mouseMoved',520,415);
+  await b.pen('mousePressed',400,495);await b.pen('mouseMoved',520,495);
+  await until(()=>a.pixel(460,495),'inbound still works');
+  const stallStart=Date.now();
+  await until(()=>a.ev("d.hub.status().delayed && !!document.querySelector('.status.yellow')"),'warning before reconnect',4000);
+  await until(async()=>await a.ev("d.hub.relay.ws!==dead && !!document.querySelector('.status.green')") && await b.pixel(460,415),'stuck uplink replaced',3500);
+  const stalledMs=Date.now()-stallStart;
+  assert.ok(stalledMs<5000,'stalled route must recover during writing');
+  await a.pen('mouseReleased',520,415);await b.pen('mouseReleased',520,495);
+  await until(async()=>(await strokes(a)).length===12 && (await strokes(b)).length===12,'both reconnected pens saved');
+  assert.deepEqual(await strokes(a),await strokes(b));
+  console.log({repairMs,stalledMs});
+  await a.ev(`d.act(()=>{for(let i=0;i<2000;i++){
+    const [x,y]=d.toWorld(120+i%70*11,110+Math.floor(i/70)*4);
+    d.addItem({id:'tile'+i,type:'rect',page:d.S.page,x,y,z:20+i,s:1,w:6,h:3,color:'#444',size:1});
+  }})`);
+  await until(()=>b.ev("d.items.has('tile1999')"),'populated board');
+  await sleep(200);
+  const frames=()=>Promise.all(pair.map(p=>p.ev('d.STATS.full')));
+  const before=await frames(), samples=[];
+  for(let n=0;n<10;n++){
+    const x=160+65*n, y=315;
+    const started=Date.now();
+    await Promise.all(pair.map(async(p,i)=>{
+      await p.pen('mousePressed',x,y+120*i);await p.pen('mouseMoved',x+40,y+120*i);
+    }));
+    await until(async()=>await b.pixel(x+20,y)&&await a.pixel(x+20,y+120),'both pens before lift',750);
+    samples.push(Date.now()-started);
+    await Promise.all(pair.map((p,i)=>p.pen('mouseReleased',x+40,y+120*i)));
+  }
+  await until(async()=>(await strokes(a)).length===32 && (await strokes(b)).length===32,'rapid simultaneous commits');
+  assert.deepEqual(await strokes(a),await strokes(b));
+  const redraws=(await frames()).map((n,i)=>n-before[i]);
+  console.log({redraws,samples});
+  assert.ok(redraws.every(n=>n<3),'disjoint strokes should not repaint the full sheet');
+  // Cross in the same spot. Both overlays must be visible before release.
+  await Promise.all(pair.map(async(p,i)=>{
+    await p.pen('mousePressed',350,270+i*80);await p.pen('mouseMoved',510,350-i*80);
+  }));
+  await until(async()=>await a.pixel(390,330)&&await b.pixel(390,290),'crossed previews',800);
+  await Promise.all(pair.map((p,i)=>p.pen('mouseReleased',510,350-i*80)));
+  await until(async()=>(await strokes(a)).length===34 && (await strokes(b)).length===34,'crossed pens saved');
+  const ordered=p=>p.ev("d.pageItems().filter(i=>i.type==='stroke').map(i=>[i.id,i.z,i.x,i.y,i.pts])");
+  assert.deepEqual(await ordered(a),await ordered(b),'same stroke geometry and stack order');
+  // The saved stroke and undo can overtake every preview on a slow route.
+  await b.ev(`{
+    const pipe=[...d.hub.links].find(l=>l.kind==='relay').pipe, rx=pipe.onmessage, held=[];
+    pipe.onmessage=data=>{
+      if(typeof data==='string' && ['live','inkSync','liveEnd'].includes(JSON.parse(data).t)) held.push(data);
+      else rx(data);
+    };
+    window.deliverLate=()=>{pipe.onmessage=rx;held.forEach(rx);return held.length;};
+  }`);
+  await a.pen('mousePressed',600,270);await a.pen('mouseMoved',720,270);await a.pen('mouseReleased',720,270);
+  await until(async()=>(await strokes(b)).length===35,'saved before preview');
+  await a.ev('d.undo.undo()');
+  await until(async()=>(await strokes(b)).length===34,'undo before preview');
+  assert.ok(await b.ev('deliverLate()')>=2);
+  await b.ev('new Promise(ok=>requestAnimationFrame(()=>requestAnimationFrame(()=>ok(true))))');
+  assert.equal(await b.pixel(660,270),false,'late preview must not resurrect undone ink');
+  // Lose the first chunk twice and an independent acknowledgement. A retransmitted
+  // duplicate must not leave a second incomplete transfer behind.
+  await b.ev(`{
+    const pipe=[...d.hub.links].find(l=>l.kind==='relay').pipe, rx=pipe.onmessage, tx=pipe.send;
+    window.lostChunk=0;
+    pipe.onmessage=data=>{
+      if(data[0]===4 && new DataView(data.buffer,data.byteOffset).getUint16(5)===0){
+        if(++window.lostChunk===2) pipe.onmessage=rx;
+        return;
+      }
+      rx(data);
+    };
+    pipe.send=data=>{
+      if(typeof data==='string' && JSON.parse(data).t==='chunkAck'){
+        pipe.send=tx;window.lostAck=true;return;
+      }
+      tx(data);
+    };
+  }`);
+  await a.ev("void d.act(()=>d.addItem({id:'repair',type:'rect',page:d.S.page,z:1,x:0,y:0,s:1,w:4,h:4,size:2,color:'#000',note:'y'.repeat(90000)}))");
+  await until(()=>b.ev("window.lostChunk===2 && window.lostAck && d.items.get('repair')?.note.length===90000"),'chunk and ack recovery',5200);
+  await until(async()=>await a.ev("[...d.hub.links].every(l=>!l.inFlight.size)") && await b.ev("[...d.hub.links].every(l=>!l.chunks.size)"),'queues drained',2500);
   // The pointer is a transient overlay in world coordinates, including when
   // one person has zoomed in. Holding still must keep it visible.
   await a.ev("document.querySelector('[aria-label=\"Указка\"]').click()");
@@ -401,11 +542,12 @@ try {
   await b.ev(`document.querySelector('${eye}').click()`);
   assert.equal(await b.ev('d.S.follow'),null);
   assert.deepEqual(errors,[]);
-  console.log({directMs,backupMs,recoveryMs,stylusMs:Date.now()-start,committed:9,bulkBytes:1500000,chromeErrors:errors.length});
+  console.log({directMs,backupMs,recoveryMs,committed:34,bulkBytes:3000000,chromeErrors:errors.length});
 } finally {
   for(const ws of sockets)ws.close();
   for(const p of children)p.kill();
-  server.closeAllConnections();server.close();
+  server.closeAllConnections();server.close();db.close();
+  profiles.push(root);
   for(const d of profiles) await fs.rm(d,{recursive:true,force:true,maxRetries:4,retryDelay:200}).catch(()=>{});
 }
 
