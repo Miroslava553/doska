@@ -32,7 +32,18 @@ class Link {
     this.transferId = Math.floor(Math.random() * 0x100000000);
     this.remote = null; // hello собеседника
     this.lastRx = Date.now(); this.pings = false; this.remoteHidden = false; // проверка «жив ли канал»
-    pipe.onmessage = (d) => { this.lastRx = Date.now(); this.receive(d); };
+    pipe.onmessage = (d) => {
+      if (!this.alive) return;
+      this.lastRx = Date.now();
+      if (this.stalled) {
+        this.stalled = false;
+        // Clear the other side's warning now, even with throttled timers.
+        this.ping(typeof document !== 'undefined' && document.hidden);
+        this.hub.resync(80);
+        this.hub.emitStatus();
+      }
+      this.receive(d);
+    };
     pipe.onclose = () => this.closed();
   }
   start() {
@@ -85,6 +96,7 @@ class Link {
     try { this.pump(); } catch { this.close(); }
   }
   sendJSON(o) { if (this.alive) try { this.pipe.send(JSON.stringify(o)); } catch (e) { console.warn(e); } }
+  ping(hid) { this.sendJSON({ t:'ping', hid, needHello: !this.remote || !!this.stalled, stalled: this.stalled }); }
   requestState(sv) {
     clearTimeout(this.stateTimer);
     if (!this.alive) return;
@@ -106,7 +118,42 @@ class Link {
       let o; try { o = JSON.parse(d); } catch { return; }
       if (!o || typeof o !== 'object') return;
       if (o.t === 'chunkAck') { this.ack(o.key); return; }
-      if (o.t === 'ping') { this.pings = true; this.remoteHidden = !!o.hid; return; }
+      if (o.t === 'editCheck') {
+        // A missing final edit has no later update to expose a gap. A pure
+        // deletion does not advance the Yjs clock, so check that separately.
+        const store = this.hub.doc.store;
+        const valid = n => Number.isSafeInteger(n) && n >= 0;
+        if (!valid(o.client) || !valid(o.clock) || !Array.isArray(o.deleted)) return;
+        const missing = Y.getState(store,o.client) < o.clock || o.deleted.slice(0,32).some(pair => {
+          if (!Array.isArray(pair) || !valid(pair[0]) || !valid(pair[1])) return false;
+          const [client,clock] = pair;
+          return Y.getState(store,client) <= clock || !Y.getItem(store,{client,clock}).deleted;
+        });
+        if (missing) this.requestState();
+        return;
+      }
+      if (o.t === 'ping') {
+        const firstPing = !this.pings;
+        this.pings = true;
+        this.remoteHidden = !!o.hid;
+        this.canReply = typeof o.needHello === 'boolean';
+        // The return direction may be broken even while we hear this peer.
+        if (!!o.stalled !== !!this.sendStalled) {
+          this.sendStalled = !!o.stalled;
+          this.hub.emitStatus();
+        }
+        // A live socket doesn't guarantee that the other board received our
+        // identity. Answer on this route, even when it isn't the primary one.
+        if ((o.needHello || (firstPing && !this.canReply)) && this.lastRx - (this.lastHelloReply || 0) >= 1000) {
+          this.lastHelloReply = this.lastRx;
+          this.sendJSON(this.hub.helloMsg());
+        } else if (this.canReply && typeof document !== 'undefined' && document.hidden) {
+          // Background timers may run only once a minute. Answer on receipt.
+          this.sendJSON({ t:'pong' });
+        }
+        return;
+      }
+      if (o.t === 'pong') return;
       if (o.t === 'hello') { this.remote = o; this.hub.emitStatus(); }
       // Indexed ink is safe on every route. Never wait for the first route
       // when a healthy backup has already delivered the points.
@@ -178,8 +225,22 @@ export class Hub {
     this.listeners = { ephemeral: [], status: [] };
     this.seq = 0; this.latest = new Map();
     this.peerState = 'off'; this.peerError = '';
-    doc.on('update', (u, origin) => {
+    const deletes = [];
+    let checkTimer;
+    doc.on('update', (u, origin, _, txn) => {
       for (const l of this.links) if (l !== origin && !(origin instanceof Link && l.kind !== 'tab' && l.remote && l.remote.id === origin.remote?.id)) l.sendBin(T_UPDATE, u);
+      if (!txn?.local || !this.links.size) return;
+      // One small checkpoint per burst, even during continuous drawing.
+      // Sample up to 32 transactions. The regular full sync remains a fallback.
+      const first = txn.deleteSet.clients.entries().next().value;
+      if (first?.[1]?.length) {
+        if (deletes.length === 32) deletes.shift();
+        deletes.push([first[0],first[1][0].clock]);
+      }
+      if (!checkTimer) checkTimer = setTimeout(() => {
+        checkTimer = null;
+        this.broadcast({ t:'editCheck', client:doc.clientID, clock:Y.getState(doc.store,doc.clientID), deleted:deletes.splice(0) });
+      }, 500);
     });
     // Связь «подвисла» (пропал Wi-Fi, уснул ноутбук): канал вроде открыт, но ничего не доходит.
     // A throttled or sleeping local tab has not been observing the connection.
@@ -191,14 +252,22 @@ export class Hub {
       const resumed = now - lastTick > 5000;
       lastTick = now;
       if (resumed && !hid) this.wake();
-      if (!hid) this.probeRelay();
+      else this.probeRelay(resumed);
       if (now - (this.lastPeerPing || 0) < 1900 && !resumed) return;
       this.lastPeerPing = now;
       for (const l of [...this.links]) {
         if (!l.alive || l.kind === 'tab') continue;
-        l.sendJSON({ t: 'ping', hid });
         if (resumed) l.lastProbe = now;
-        if (!hid && l.pings && now - Math.max(l.lastRx, l.lastProbe || 0) > (l.remoteHidden ? 90000 : 20000)) {
+        const quiet = now - Math.max(l.lastRx, l.lastProbe || 0);
+        const legacyHidden = l.remoteHidden && !l.canReply;
+        if (!hid && (l.pings || l.kind === 'relay') && !l.stalled && quiet > (legacyHidden ? 90000 : 7000)) {
+          l.stalled = true;
+          this.emitStatus();
+        }
+        l.ping(hid);
+        // Only the relay's leave/disconnect messages remove a room member.
+        // If both boards discard the pipe on silence, neither can ping again.
+        if (!hid && l.kind !== 'relay' && l.pings && quiet > (l.remoteHidden ? 90000 : 20000)) {
           l.close();
         }
       }
@@ -217,11 +286,11 @@ export class Hub {
     const slow = !force && !!r.waitingSince && now - r.waitingSince >= 1500;
     if (slow !== r.slow) { r.slow = slow; this.emitStatus(); }
     // Incoming ink alone says nothing about whether our uplink still works.
-    if (!force && r.waitingSince && now - r.waitingSince >= (writing ? 2500 : 5000)) {
+    if (!force && r.waitingSince && now - r.waitingSince >= (writing ? 2500 : 3500)) {
       r.restart();
       return;
     }
-    if (force || now - r.lastCheck >= (writing ? 750 : r.pipes.size ? 2000 : 6000)) {
+    if (force || now - r.lastCheck >= (writing ? 750 : r.pipes.size ? 1000 : 6000)) {
       if (force || !r.waitingSince) r.waitingSince = now;
       r.lastCheck = now;
       try { r.ws.send('ping'); } catch { r.restart(); }
@@ -230,6 +299,8 @@ export class Hub {
   // Интернет вернулся или вкладку снова открыли: если прямой связи нет — пробуем сразу, не ждём таймера
   wake() {
     if (this.stopped) return;
+    for (const l of this.links) l.lastProbe = Date.now();
+    this.lastPeerPing = 0;
     if (this.relay && !this.relay.ws) this.connectRelay();
     else if (this.relay?.ws?.readyState > 1) this.relay.restart();
     else this.probeRelay(true);
@@ -267,7 +338,12 @@ export class Hub {
     let nostrOpen = 0, nostrTotal = 0;
     try { const socks = this.getRelaySockets ? this.getRelaySockets() : {}; for (const ws of Object.values(socks)) { nostrTotal++; if (ws && ws.readyState === 1) nostrOpen++; } } catch {}
     const relayOpen = !!(this.relay && this.relay.ws && this.relay.ws.readyState === 1);
-    const delayed = !!this.relay?.slow && [...seen.values()].some(p => p.via.every(v => v === 'relay'));
+    const healthy = new Set();
+    for (const l of this.links) {
+      if (l.alive && l.remote && l.kind !== 'tab' && !l.stalled && !l.sendStalled &&
+          !(l.kind === 'relay' && this.relay?.slow)) healthy.add(l.remote.id);
+    }
+    const delayed = [...seen.keys()].some(id => !healthy.has(id));
     return { peers: [...seen.values()], delayed, tabs, peerState: this.peerState, peerError: this.peerError, nostrOpen, nostrTotal, relayOpen, startedAt: this.startedAt || 0, online: !!this.startedAt };
   }
   broadcast(o) {

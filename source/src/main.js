@@ -3,12 +3,13 @@ import { IndexeddbPersistence } from 'y-indexeddb';
 import { Hub, ManualConnect } from './sync.js';
 import {
   decodePts, encodePts, strokeOptions, outlinePath, paintInk, localBox, worldBox, geomWorldBox, itemTransform, hitItem, distSeg,
-  drawItem, drawBackground, setAsyncLoad, setShadePeek, fitShade, texImage, FONT, GRID, shapePolys, ERASABLE_SHAPES, rotOf, rotCenter, bakeShape, SCALE_BAKED,
+  drawItem, drawBackground, setAsyncLoad, setShadePeek, fitShade, texImage, getImage, FONT, GRID, shapePolys, ERASABLE_SHAPES, rotOf, rotCenter, bakeShape, SCALE_BAKED,
   CUTTABLE, inCuts, scaleCuts, rotPt,
   graphRows, graphPars, graphView, graphPick, graphPois, fmtCoord, GRAPH_COLORS, FILL_ALPHA,
 } from './render.js';
 import { SOLID_KINDS, prepared, reproject, moveVertex, viewOf, solidHandles, solidEdges, regularSolid } from './solid.js';
 import { insertInk } from './live-ink.js';
+import { findRegion } from './bucket.js';
 import { enablePenScrolling } from './pen-scroll.js';
 import { StrokeBuilder, oneEuro } from './pen.js';
 import { penCursor, eraserCursor, rotateCursor, selectCursor, resizeCursor, moveCursor, vertexCursor } from './cursors.js';
@@ -23,7 +24,6 @@ import { SERVER, api, pushBoard, boardSync } from './cloud.js';
 import { librarySync, selectLibrary } from './library.js';
 import { ACCOUNTS, account, isPro, openPro, openLogin, requirePro, proTag, accountControls, onAccount, inCloud, ownedBoards, PLAN } from './account.js';
 import { materialsPanel } from './materials.js';
-import { startReplay } from './replay.js';
 import { versionHistory, forgetHistory } from './history.js';
 import { saveTemplate, listTemplates, loadTemplate, deleteTemplate } from './templates.js';
 
@@ -88,6 +88,7 @@ const TOOLS = [
   { id: 'dpen', key: 'D', name: 'Пунктирная ручка', hint: 'для невидимых линий, построений и траекторий; Shift — прямая' },
   { id: 'hl', key: 'M', name: 'Маркер' },
   { id: 'eraser', key: 'E', name: 'Ластик', hint: 'E ещё раз — точный/целиком' },
+  { id: 'bucket', key: 'B', name: 'Заливка', hint: 'Нажмите внутри замкнутого контура' },
   { sep: true },
   { id: 'line', key: 'L', name: 'Линия', hint: 'L ещё раз — пунктирная; Shift — шаг 15°' },
   { id: 'dline', key: 'L L', name: 'Пунктирная линия', hint: 'Shift — шаг 15°' },
@@ -113,7 +114,7 @@ for (const [k, f] of Object.entries(FIGS)) TOOLS.push({ id: 'fig:' + k, name: f.
 const prefs = Object.assign({
   name: '', color: COLORS[Math.floor(Math.random() * 6) + 1],
   penColor: '#1e1e1e', hlColor: '#fab005', size: {},
-  gamma: 1, thin: 0.45, steady: 0.6, wheel: 'scroll', eraserPrecise: false, lasso: false, edgePan: true,
+  gamma: 1, thin: 0.45, steady: 0.6, wheel: 'scroll', eraserPrecise: false, lasso: false,
   recentColors: ['#1e1e1e', '#1971c2', '#e03131', '#2f9e44'],
 }, LS.get('prefs', {}));
 if (prefs.wheel === 'auto') prefs.wheel = 'scroll';
@@ -218,7 +219,7 @@ new MutationObserver(() => {
 // Когда открывается окно поверх страницы, все выпадающие меню закрываются, чтобы не лежать поверх него
 new MutationObserver((recs) => {
   for (const r of recs) for (const n of r.addedNodes) {
-    if (n.nodeType === 1 && n.matches?.('.modal, .am-back, .hp, .rp')) {
+    if (n.nodeType === 1 && n.matches?.('.modal, .am-back, .hp')) {
       document.querySelectorAll('.tpl-menu, .bf-menu, .mat-menu, .acc-menu, .why-pop, .pop:not(.modal .pop)').forEach((x) => { if (!n.contains(x)) x.remove(); });
       return;
     }
@@ -292,9 +293,16 @@ function feedbackDialog(kind = 'idea') {
   document.body.append(m); setTimeout(() => ta.focus(), 30);
 }
 let room = roomFromHash();
+// A second invite in this tab changes only the fragment. Reopen the document
+// so the canvas, persistence and peer connections all use the new room.
+window.addEventListener('hashchange', () => {
+  const next = roomFromHash();
+  if (next !== room && (next || ['#home','#boards',''].includes(location.hash))) location.reload();
+});
 if (SERVER) selectLibrary(LS,account()?.email);
 enablePenScrolling();
 const standaloneDemo = document.documentElement.hasAttribute('data-board-demo');
+const fullHome = !standaloneDemo && (SERVER || document.documentElement.hasAttribute('data-lodl-home'));
 
 // Переезд со старого адреса: старая страница передала доски и настройки этого браузера по одноразовой метке
 async function importMoved(token) {
@@ -335,14 +343,13 @@ function syncLibrary(render, status) {
 }
 
 function showStart() {
-  const fullHome = SERVER && !standaloneDemo;
   const nameIn = el('input', { class: 'inp', placeholder: 'Ваше имя', value: prefs.name, maxlength: 30, autocomplete: 'off', spellcheck: 'false', title: 'Отображается у собеседника рядом с вашим курсором' });
   const titleIn = el('input', { class: 'inp', placeholder: 'Название новой доски', maxlength: 40, autocomplete: 'off' });
   const codeIn = el('input', { class: 'inp', placeholder: 'Код или ссылка на доску', autocomplete: 'off', spellcheck: 'false' });
   const err = el('div', { class: 'err' });
   const saveName = () => { prefs.name = nameIn.value.trim() || prefs.name; savePrefs(); };
   nameIn.addEventListener('change',saveName);
-  const open = (code) => { saveName(); location.hash = 'r=' + code; location.reload(); };
+  const open = (code) => { saveName(); location.hash = 'r=' + code; };
   const create = (tpl = null, title = titleIn.value) => {
     const code = newRoomCode(); const t = (title.trim() || (tpl ? tpl.name : '')).slice(0, 40);
     if (t) LS.set('pendingTitle:' + code, t);
@@ -353,7 +360,7 @@ function showStart() {
       const folder = currentFolder();
       if (location.hash === '#boards' && folder) {
         LS.set('bfolderOf',{...folderOf(),[code]:folder.id});
-        library.edit('move',code,{folder:folder.id});
+        if (library) library.edit('move',code,{folder:folder.id});
       } else {
         LS.set('bfolderCur','');
       }
@@ -847,7 +854,7 @@ function startBoard(room) {
     }
     const onPage = added.filter((id) => items.get(id).page === S.page);
     const simple = !dirtyMain && !pvDrop && added.length === changed.size && !S.ov && !S.hidden.size && !S.cutPv &&
-      (!onPage.length || (stroke && !remotePv.size ? canAppendStroke(stroke) :
+      (!onPage.length || (stroke && ![...remotePv.values()].some(changesCanvas) ? canAppendStroke(stroke) :
         pageItems().slice(-onPage.length).every(it => changed.has(it.id))));
     if (simple) {
       if (onPage.length === 1) pendingAppend.push(onPage[0]);
@@ -1110,6 +1117,7 @@ function startBoard(room) {
         if (o.indexedInk) gesture?.syncInk?.(link);
         break;
       case 'bye':
+        if (changesCanvas(remotePv.get(o.id))) invalidate();
         remotePv.delete(o.id); remoteCursors.delete(o.id);
         // Keep unfinished ink across a route change until the saved stroke arrives.
         if (S.follow === o.id) S.follow = null;
@@ -1222,9 +1230,12 @@ function startBoard(room) {
   setInterval(pvMaybeSend, 250);
   // приём: состояние каждого собеседника
   var remotePv = new Map(); // (var — наблюдатель за доской может сработать раньше этой строки) peerId -> {page, sel, ov, marq, tmp, hid, er, at}
+  function changesCanvas(pv) {
+    return !!(pv && pv.page === S.page && (pv.hid.size || pv.er || (pv.ov && !pv.ov.copy)));
+  }
   function pvReceive(o) {
     const prev = remotePv.get(o.id);
-    if (!o.sel && !o.ov && !o.marq && !o.tmp && !o.hid && !o.er) { remotePv.delete(o.id); invalidate(); return; }
+    if (!o.sel && !o.ov && !o.marq && !o.tmp && !o.hid && !o.er) { remotePv.delete(o.id); invalidate(changesCanvas(prev)); return; }
     const st = { page: o.page, sel: o.sel || null, marq: o.marq || null, tmp: o.tmp || null, hid: new Set(o.hid || []), at: Date.now(),
       ov: o.ov ? { ...o.ov, ids: new Set(o.ov.ids) } : null, er: null };
     if (o.er && o.page === S.page) { // точный ластик: повторяем стирание по его точкам (вырезы и задетые объекты)
@@ -1233,10 +1244,13 @@ function startBoard(room) {
       for (let i = er.n; i < P.length; i++) { const [x, y, r] = P[i]; er.st.r = r; preciseStep(er.st, i ? P[i - 1] : P[i], P[i]); }
       er.n = P.length; st.er = er;
     }
-    remotePv.set(o.id, st); invalidate();
+    remotePv.set(o.id, st); invalidate(changesCanvas(prev) || changesCanvas(st));
   }
   // забытое состояние (связь оборвалась посреди действия) — убираем через 4 с тишины
-  setInterval(() => { const now = Date.now(); let ch = false; for (const [k, v] of remotePv) if (now - v.at > 4000) { remotePv.delete(k); ch = true; } if (ch) invalidate(); }, 1000);
+  setInterval(() => {
+    const now = Date.now();
+    for (const [k,v] of remotePv) if (now-v.at>4000) { remotePv.delete(k); invalidate(changesCanvas(v)); }
+  },1000);
   // что из чужих действий касается рисования на этом листе
   function remoteView() {
     let hidden = null, pieces = null, ovById = null, cuts = null;
@@ -1563,6 +1577,7 @@ function startBoard(room) {
   // ---------- страницы ----------
   function setPage(id, silent) {
     if (!id || !yPages.has(id) || yPages.get(id).get('deletedAt')) return;
+    holdingScale?.();
     hideLaser();
     closeEditors(true);
     if (S.page && S.pageShown) viewByPage[S.page] = { ...S.view }; // лист ещё не показывали (ждали листов собеседника) — его вид не запоминаем
@@ -2037,7 +2052,6 @@ function startBoard(room) {
     if (e.pointerType !== 'touch') {
       const pr = readPoint(e, e.pointerType)[2];
       lastPtr = { sx: e.clientX, sy: e.clientY, p: pr, kind: e.pointerType, ev: { shiftKey: e.shiftKey, altKey: e.altKey } };
-      kickAutoScroll();
       if (bigEraser()) invalidate(false);
     }
     if (e.pointerType === 'touch' && touches.has(e.pointerId)) {
@@ -2169,45 +2183,7 @@ function startBoard(room) {
     });
   }
 
-  // Автопрокрутка у края экрана.
-  // 1) Во время рисования, стирания, перетаскивания: упёрлась в край — доска сразу плавно едет, линия продолжается.
-  // 2) Без нажатия: мышь или перо уткнулись в левый/правый край — доска едет вбок и разгоняется.
-  let lastPtr = null, scrollRaf = 0, scrollT = 0, hoverEdgeSince = 0;
-  function edgeVelocity(now) {
-    if (!lastPtr || !prefs.edgePan || pinch || S.space) return [0, 0];
-    const { sx, sy } = lastPtr;
-    if (gesture && gesture.autoScroll) { // только перенос объектов; при рисовании и стирании доска сама не едет
-      const Z = 44, ZB = 56, MAX = 900; // px/с
-      const f = (d, z) => Math.pow(Math.min(1, Math.max(0, d) / z), 1.6) * MAX;
-      const vx = sx < Z ? -f(Z - sx, Z) : sx > W - Z ? f(sx - (W - Z), Z) : 0;
-      const vy = sy < Z ? -f(Z - sy, Z) : sy > H - ZB ? f(sy - (H - ZB), ZB) : 0;
-      return [vx, vy];
-    }
-    if (!gesture && lastPtr.kind === 'mouse' && sy > 70 && sy < H - 8) { // перо у края — доска стоит на месте
-      const Z = 6;
-      const dir = sx <= Z ? -1 : sx >= W - 1 - Z ? 1 : 0;
-      if (!dir) { hoverEdgeSince = 0; return [0, 0]; }
-      if (!hoverEdgeSince) hoverEdgeSince = now;
-      const held = (now - hoverEdgeSince) / 1000; // разгон: 250 → 1400 px/с за ~1,2 с
-      return [dir * Math.min(1400, 250 + held * 950), 0];
-    }
-    hoverEdgeSince = 0;
-    return [0, 0];
-  }
-  function kickAutoScroll() { if (!scrollRaf) { scrollT = 0; scrollRaf = requestAnimationFrame(autoScrollFrame); } }
-  function autoScrollFrame(now) {
-    scrollRaf = 0;
-    const [vx, vy] = edgeVelocity(now);
-    if (!vx && !vy) { scrollT = 0; return; }
-    const dt = scrollT ? Math.min(0.05, (now - scrollT) / 1000) : 1 / 60; scrollT = now;
-    S.view.x -= vx * dt; S.view.y -= vy * dt;
-    if (gesture && gesture.autoScroll && lastPtr) {
-      const [wx, wy] = toWorld(lastPtr.sx, lastPtr.sy);
-      gesture.move([wx, wy, lastPtr.p, lastPtr.sx, lastPtr.sy], lastPtr.ev);
-    }
-    viewChanged(false); invalidate();
-    scrollRaf = requestAnimationFrame(autoScrollFrame);
-  }
+  let lastPtr = null;
 
   // ---------- жесты ----------
   function panGesture(e) {
@@ -2226,6 +2202,107 @@ function startBoard(room) {
     };
   }
 
+  // A palette click may recolour only the object from the last bucket tap.
+  // Refreshes from undo, another participant or a page switch invalidate it.
+  let lastFill = null, faceShading = false, clearingFill = false;
+  document.addEventListener('pointerdown', e => {
+    if (!e.target.closest?.('.cbtn,.cur-color,.pal-pop,[data-grp="size:bucket"]')) lastFill = null;
+  }, true);
+  function freshFill() {
+    return S.tool === 'bucket' && lastFill && lastFill.page === S.page &&
+      items.get(lastFill.id) === lastFill && !lastFill.locked && !hiddenByShade(lastFill) ? lastFill : null;
+  }
+  function paintFill(it, color) {
+    const fields = it.type === 'region' ? {color} : {fill:true, fillColor:color, fo:1};
+    if (it.type === 'fig' && SOLID_KINDS.has(it.kind)) fields.faceShading = faceShading;
+    act(() => setFields(it.id, fields));
+    lastFill = items.get(it.id);
+  }
+  function clearFill(it) {
+    if (!it || it.locked || hiddenByShade(it)) return;
+    if (it.type === 'region') yItems.delete(it.id);
+    else if (isFilled(it)) setFields(it.id, { fill:false, fillColor:null, fo:FILL_ALPHA, faceShading:false });
+  }
+  function fillAt(x,y) {
+    const all = pageItems().filter(it => !hiddenByShade(it));
+    const color = currentColor();
+    let target = null;
+    for (let i=all.length-1;i>=0;i--) {
+      const it = all[i];
+      // Transparent outlines may sit above a separately filled compartment.
+      if (clearingFill && fillableItem(it) && !it.fill) continue;
+      if (fillableItem(it) && hitItem({...it,fill:true},x,y,0)) { target=it; break; }
+      if (['image','region','shade'].includes(it.type) && hitItem(it,x,y,0)) {
+        if (it.type === 'region') { target=it; break; }
+        if (it.type !== 'shade' || !it.open) return;
+      }
+    }
+    if (target?.locked) { toast('Объект закреплён'); return; }
+    if (clearingFill) {
+      if (target) act(() => clearFill(target));
+      else toast('Здесь нет заливки');
+      return;
+    }
+    if (target) {
+      const [l,t,r,b] = worldBox(target);
+      // A dividing line or a smaller closed contour makes two separate areas.
+      const divided = all.some(other => {
+        if (other===target || !(other.type==='stroke' || ERASABLE_SHAPES.has(other.type))) return false;
+        const [a,c,d,f] = worldBox(other);
+        return a<r && c<b && d>l && f>t && !(a<=l && c<=t && d>=r && f>=b && fillableItem(other));
+      });
+      if (target.type==='region' || (target.type==='fig' && SOLID_KINDS.has(target.kind)) ||
+          (!divided && !target.cuts?.length)) return paintFill(target,color);
+    }
+    // A patch inside a divided, unfilled shape sits underneath its outline.
+    // A second bucket tap should reuse the patch without covering that line.
+    if (target && !target.fill) {
+      for (let i=all.length-1;i>=0;i--) {
+        const patch=all[i];
+        if (patch.type==='region' && !patch.locked && hitItem(patch,x,y,0)) return paintFill(patch,color);
+      }
+    }
+    const region = findRegion(all,x,y);
+    if (!region) { toast('Нажмите внутри замкнутого контура'); return; }
+    const id = uid();
+    // A separate patch sits behind the ink. Never cover an imported image.
+    const z = target?.fill ? target.z + 0.001 : (all[0]?.z ?? 0) - 1;
+    act(() => addItem({...region, id, page:S.page, color, z}));
+    lastFill = items.get(id);
+  }
+  function bucketOptions(anchor) {
+    const modes = el('div', {class:'sz-modes bucket-modes'});
+    const choose = clear => {
+      if (clear) lastFill = null;
+      clearingFill = clear;
+      if (S.tool !== 'bucket') setTool('bucket');
+      else renderToolbar();
+      refresh();
+    };
+    for (const [clear,label] of [[false,'Залить'],[true,'Убрать заливку']]) {
+      modes.append(el('button',{class:'sz-mode',onclick:()=>choose(clear)},
+        icon(clear?'bucketOff':'bucket'),label));
+    }
+    const refresh = () => {
+      for (const [i,b] of [...modes.children].entries()) {
+        b.classList.toggle('on', !!i === clearingFill);
+        b.setAttribute('aria-pressed',String(!!i === clearingFill));
+      }
+    };
+    refresh();
+    const button = el('button', {class:'mi bucket-shadow', role:'checkbox', 'aria-checked':String(faceShading),
+      onclick:() => {
+        faceShading = !faceShading;
+        button.setAttribute('aria-checked', String(faceShading));
+        if (S.tool !== 'bucket' || clearingFill) choose(false);
+        const it = freshFill();
+        if (it?.type === 'fig' && SOLID_KINDS.has(it.kind)) paintFill(it,it.fillColor);
+      }}, el('span',{class:'mi-l'},el('span',{class:'ic',html:figIcon('cube')}),'Тени на гранях'),
+      el('span',{class:'bucket-check','aria-hidden':'true',html:ICONS.check}));
+    const pop = popover(anchor,[modes,el('div',{class:'mh'},'Стереометрия'),button]);
+    hoverPop(pop,anchor,'size:bucket');
+  }
+
   function toolGesture(pt, e) {
     switch (S.tool) {
       case 'laser':
@@ -2234,6 +2311,13 @@ function startBoard(room) {
         return null;
       case 'pen': case 'hl': case 'dpen': return inkGesture(pt, e);
       case 'eraser': return eraserGesture(pt);
+      case 'bucket': {
+        const page=S.page;
+        return {move(){}, end(up) {
+          if (up.type==='pointerup' && S.page===page && S.tool==='bucket' &&
+              Math.hypot(up.clientX-e.clientX,up.clientY-e.clientY)<12) fillAt(pt[0],pt[1]);
+        }};
+      }
       case 'select': return selectGesture(pt, e);
       case 'line': case 'dline': case 'arrow': case 'darrow': case 'arrow2': case 'arrowin': case 'rect': case 'ellipse': case 'circle': return shapeGesture(pt);
       default: if (S.tool.startsWith('fig:')) return shapeGesture(pt);
@@ -2525,6 +2609,10 @@ function startBoard(room) {
     if (it.type === 'stroke') {
       const thin = it.kind === 'pen' ? (it.thin ?? 0.5) : 0;
       line(decodePts(it), (p) => it.size * Math.max(0.05, 0.5 - thin * (0.5 - (p ?? 1))));
+    } else if (it.type === 'region') {
+      const step = Math.max(1,Math.max(it.w,it.h)/80);
+      for (let x=0;x<it.w;x+=step) for (let y=0;y<it.h;y+=step)
+        if (hitItem(it,it.x+x*it.s,it.y+y*it.s,0)) out.push([x,y]);
     } else if (it.type === 'text' || it.type === 'tex') { // текст и формулы: вся их рамка
       const b = contentBox(it), st = Math.max(0.75, Math.min(b[2] - b[0], b[3] - b[1]) / 30);
       for (let x = b[0]; x <= b[2]; x += st) for (let y = b[1]; y <= b[3]; y += st) out.push([x, y]);
@@ -2893,7 +2981,7 @@ function startBoard(room) {
       const x0 = Math.min(...W.map((q) => q[0])), y0 = Math.min(...W.map((q) => q[1]));
       const out = { id: it.id, type: 'poly', page: it.page, z: it.z, x: x0, y: y0, s: 1, color: it.color, size: it.size, closed: it.type === 'poly' ? !!it.closed : true, pts: W.map(([x, y]) => [x - x0, y - y0]) };
       if (it.dash) { out.dash = true; if (it.doff) out.doff = it.doff; if (it.dfig) out.dfig = true; }
-      if (it.fill) { out.fill = true; if (it.fo != null) out.fo = it.fo; }
+      if (it.fill) { out.fill = true; if (it.fillColor) out.fillColor = it.fillColor; if (it.fo != null) out.fo = it.fo; }
       const fk = it.type === 'fig' ? it.kind : it.type === 'rect' ? 'rect' : it.fk; if (fk) out.fk = fk;
       return out;
     };
@@ -3089,7 +3177,7 @@ function startBoard(room) {
       S.ov = { ids: new Set(S.sel), dx: 0, dy: 0, copy: canCopy };
       let moved = false;
       return {
-        hideSel: false, autoScroll: true,
+        hideSel: false,
         move(p, ev) {
           S.ov.dx = p[0] - pt[0]; S.ov.dy = p[1] - pt[1];
           if (ev && ev.altKey && !(hit && hit.locked)) S.ov.copy = true;
@@ -3116,7 +3204,6 @@ function startBoard(room) {
     const base = new Set(S.sel);
     const lasso = false; const path = [[pt[0], pt[1]]]; let cur = pt;
     const g = {
-      autoScroll: true, // рамка дошла до края экрана — доска едет, выделение продолжается
       move(p) { cur = p; if (lasso) path.push([p[0], p[1]]); update(); },
       pvMarq: () => [pt[0], pt[1], cur[0], cur[1]],
       drawScreen(c) {
@@ -3786,12 +3873,12 @@ function startBoard(room) {
     if (!it || it.page !== S.page || it.locked) { S.justDrawn = null; return null; }
     return it;
   }
-  function dropJustDrawn() { if (S.justDrawn) { S.justDrawn = null; invalidate(false); } }
+  function dropJustDrawn() { lastFill = null; if (S.justDrawn) { S.justDrawn = null; invalidate(false); } }
   function selectNew(id, backTo = null) {
     if (S.tool !== 'select') setTool('select', { noToggle: true });
     S.sel = new Set([id]); S.autoBack = id; S.autoBackTool = backTo; invalidate();
   }
-  const KIND_NAMES = { text: 'текст', tex: 'формула', graph: 'график', note: 'стикер', image: 'картинка', stroke: 'линия', poly: 'многоугольник', rect: 'прямоугольник', ellipse: 'эллипс', line: 'отрезок', arrow: 'стрелка' };
+  const KIND_NAMES = { region: 'заливка', text: 'текст', tex: 'формула', graph: 'график', note: 'стикер', image: 'картинка', stroke: 'линия', poly: 'многоугольник', rect: 'прямоугольник', ellipse: 'эллипс', line: 'отрезок', arrow: 'стрелка' };
   const itemName = (i) => (i.type === 'fig' ? (FIGS[i.kind]?.name || 'фигура').toLowerCase() : i.type === 'ellipse' && i.center ? 'окружность' : KIND_NAMES[i.type] || 'объект');
   const SQ3 = Math.sqrt(3) / 2;
   // Равнобедренный / равносторонний из треугольника, нарисованного по точкам
@@ -3945,28 +4032,95 @@ function startBoard(room) {
   }
   // Один шаг кнопки: ×0,8 и ×1,25 — нажали «меньше», потом «больше», и размер вернулся точно.
   const SCALE_STEP_DOWN = 0.8, SCALE_STEP_UP = 1.25;
-  function scaleSel(k) {
-    const its = [...S.sel].map((id) => items.get(id)).filter((i) => i && !i.locked);
+  function scalePlan() {
+    const its = [...S.sel].map(id => items.get(id)).filter(i => i && !i.locked && i.page===S.page);
     if (!its.length) return;
     let gb = null;
-    for (const it of its) { const w = geomWorldBox(it); gb = gb ? [Math.min(gb[0], w[0]), Math.min(gb[1], w[1]), Math.max(gb[2], w[2]), Math.max(gb[3], w[3])] : w; }
-    const big = Math.max(gb[2] - gb[0], gb[3] - gb[1]);
-    // дальше не пускаем: крошку уже не разглядеть и не ухватить, а гигант не помещается ни на один экран
-    if (k < 1 && big * k < 6) { toast('Меньше уже нельзя'); return; }
-    if (k > 1 && big * k > 60000) { toast('Больше уже нельзя'); return; }
-    // точка, которая стоит на месте: край со стороны панели, по центру. Панель не прыгает, и кнопку можно нажимать подряд
-    const sb = selBar.hidden ? null : selBar.getBoundingClientRect();
-    const barBelow = sb && sb.top > toScreen(0, (gb[1] + gb[3]) / 2)[1];
-    const ax = (gb[0] + gb[2]) / 2, ay = barBelow ? gb[3] : gb[1];
-    const ov = { ids: new Set(its.map((i) => i.id)), ax, ay, k, dx: 0, dy: 0 };
-    if (sb) selBar._pin = { ids: [...S.sel].join(), v: `${S.view.x},${S.view.y},${S.view.z}`, left: selBar.style.left, top: selBar.style.top };
+    for (const it of its) {
+      const w = geomWorldBox(it);
+      gb = gb ? [Math.min(gb[0],w[0]),Math.min(gb[1],w[1]),Math.max(gb[2],w[2]),Math.max(gb[3],w[3])] : w;
+    }
+    // A dot has only one centre point. Its visible diameter is its size.
+    const big = Math.max(gb[2]-gb[0],gb[3]-gb[1]) || its.reduce((n,it)=>Math.max(n,(it.size||1)*(it.s||1)),1);
+    const below = !selBar.hidden && selBar.getBoundingClientRect().top > toScreen(0,(gb[1]+gb[3])/2)[1];
+    const ov = { ids:new Set(its.map(i=>i.id)), ax:(gb[0]+gb[2])/2, ay:below?gb[3]:gb[1], k:1, dx:0, dy:0 };
+    return {its,ov,big};
+  }
+  function scaleSel(k, plan = scalePlan()) {
+    if (!plan || k === 1) return;
+    const {its,ov,big} = plan;
+    if (k < 1 && big*k < 6-1e-6) { toast('Меньше уже нельзя'); return; }
+    if (k > 1 && big*k > 60000+1e-6) { toast('Больше уже нельзя'); return; }
+    ov.k = k;
+    if (!selBar.hidden) selBar._pin = { ids: [...S.sel].join(), v: [S.view.x,S.view.y,S.view.z].join(), left: selBar.style.left, top: selBar.style.top };
     act(() => {
       for (const it of its) {
-        if (SCALE_BAKED.has(it.type)) { setFields(it.id, bakeShape(it, k, k, ax, ay)); continue; }
-        const t = itemTransform(it, ov); setFields(it.id, { x: t.x, y: t.y, s: t.s });
+        if (SCALE_BAKED.has(it.type)) { setFields(it.id, bakeShape(it,k,k,ov.ax,ov.ay)); continue; }
+        const t = itemTransform(it,ov); setFields(it.id,{x:t.x,y:t.y,s:t.s});
       }
     });
     queueMicrotask(() => { selBar._sync?.(); placeSelBar(); });
+  }
+  // Preview like a corner drag. Only release changes the shared document,
+  // so a long press adds one undo entry and no stream of saved intermediate sizes.
+  let holdingScale = null;
+  function bindScale(button, up) {
+    button.classList.add('scale-btn');
+    button.dataset.scale = up ? 'up' : 'down';
+    button.setAttribute('aria-label',up ? 'Увеличить' : 'Уменьшить');
+    button.oncontextmenu = e => e.preventDefault();
+    button.onclick = e => {
+      e.stopPropagation();
+      if (!e.detail && !penTapNow && !holdingScale) scaleSel(up ? SCALE_STEP_UP : SCALE_STEP_DOWN);
+    };
+    button.onpointerdown = e => {
+      if (e.button !== 0 || !e.isPrimary || holdingScale || gesture || S.ov) return;
+      const plan = scalePlan();
+      if (!plan) return;
+      const {its,ov,big} = plan;
+      const id = e.pointerId, page = S.page, selected = [...S.sel].join();
+      const valid = () => button.isConnected && !selBar.hidden && S.page === page &&
+        selected === [...S.sel].join() && its.every(it=>items.get(it.id)===it);
+      const controller = new AbortController();
+      const opts = {capture:true,signal:controller.signal};
+      const step = up ? SCALE_STEP_UP : SCALE_STEP_DOWN;
+      let animation, last, timer;
+      function finish(commit) {
+        if (holdingScale !== cancel) return;
+        holdingScale = null;
+        clearTimeout(timer); cancelAnimationFrame(animation);
+        controller.abort();
+        if (button.hasPointerCapture(id)) button.releasePointerCapture(id);
+        const preview = S.ov === ov;
+        if (preview) S.ov = null;
+        if (commit && valid()) scaleSel(preview ? ov.k : step,plan);
+        if (preview) invalidate();
+      }
+      const cancel = () => finish(false);
+      holdingScale = cancel;
+      const tick = now => {
+        if (!valid() || (S.ov && S.ov !== ov)) return cancel();
+        const dt = clamp(now-last,0,50); last = now;
+        S.ov = ov;
+        const max = big > 0 ? Math.max(1,60000/big) : 1;
+        const min = big > 0 ? Math.min(1,6/big) : 1;
+        ov.k = clamp(ov.k*Math.pow(step,dt/180),min,max);
+        invalidate();
+        if (ov.k !== (up ? max : min)) animation = requestAnimationFrame(tick);
+      };
+      button.setPointerCapture(id);
+      timer = setTimeout(()=>{last=performance.now(); animation=requestAnimationFrame(tick);},260);
+      button.addEventListener('pointerup',ev=>{
+        if (ev.pointerId===id) finish(S.ov===ov || button.contains(document.elementFromPoint(ev.clientX,ev.clientY)));
+      },opts);
+      // Capture can be lost on the document itself if a peer deletes the
+      // selection or replaces the toolbar during the hold.
+      for (const type of ['pointercancel','lostpointercapture']) window.addEventListener(type,ev=>{if(ev.pointerId===id) cancel();},opts);
+      window.addEventListener('pointerdown',cancel,opts);
+      window.addEventListener('keydown',cancel,opts);
+      window.addEventListener('blur',cancel,{signal:controller.signal});
+      document.addEventListener('visibilitychange',cancel,opts);
+    };
   }
   function mirrorSel() {
     const todo = [...S.sel].map((id) => items.get(id)).filter(Boolean).map((i) => [i, mirrorFields(i)]).filter(([, f]) => f);
@@ -4035,9 +4189,8 @@ function startBoard(room) {
         add('fig:triangle', 'Сделать равнобедренным', 'Вершина встаёт над серединой основания', () => set(triangleFix(it, 'iso')));
       }
     }
-    // удалить и дублировать рядом, перед «−» и «+»: так удобнее Мире
     add('trash', 'Удалить', 'Delete', deleteSelection, 'danger');
-    add('copy', 'Дублировать', 'Ctrl+D', duplicate);
+    add('copy', 'Копировать', 'Ctrl+C', copyToClipboard, 'copy-selection');
     // размер всего выделенного целиком: рисунки, надписи, формулы и фигуры уменьшаются вместе, пропорции сохраняются
     if (its.some((i) => !i.locked)) {
       add('minus', 'Уменьшить', 'Уменьшить выделенное целиком, пропорции сохраняются', () => scaleSel(SCALE_STEP_DOWN));
@@ -4073,7 +4226,7 @@ function startBoard(room) {
     range.addEventListener('input', () => { begin(); const v = Math.round(100 - +range.value) / 100; act(() => { for (const id of ids) if (items.get(id)) setFields(id, { fo: v }); }); val.textContent = range.value + '%'; });
     // фокус не держим: Ctrl+Z и клавиши инструментов сразу работают на доске
     range.addEventListener('change', () => { finish(); range.blur(); }); range.addEventListener('pointerup', finish); range.addEventListener('blur', finish);
-    const off = el('button', { class: 'btn fill-off', onclick: () => { finish(); act(() => { for (const id of ids) if (items.get(id)) setFields(id, { fill: false }); }); closePopovers(); } }, 'Убрать заливку');
+    const off = el('button', { class: 'btn fill-off', onclick: () => { finish(); act(() => { for (const id of ids) clearFill(items.get(id)); }); closePopovers(); } }, 'Убрать заливку');
     const body = el('div', { class: 'fill-pop' }, el('div', { class: 'mh' }, 'Прозрачность заливки'), el('div', { class: 'sz-row' }, range, val), off);
     if (anchor && anchor.isConnected) popover(anchor, body); else popoverAt((lastPtr?.sx ?? W / 2) + 8, (lastPtr?.sy ?? H / 2) + 8, body);
   }
@@ -4114,11 +4267,94 @@ function startBoard(room) {
     return { el: el('div', { class: 'sz-row' }, range, val), paint, range };
   }
   const actIcon = (ic) => (ic.startsWith('fig:') ? figIcon(ic.slice(4)) : ICONS[ic] || '');
+  const visibleSelection = () => pageItems().filter(it => S.sel.has(it.id) && !hiddenByShade(it) && !(it.type === 'shade' && it.open));
+  function selectedPicture(selected = visibleSelection(), transparent = false, pad = 4) {
+    if (!selected.length) { toast('Нет видимых объектов'); return; }
+    let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
+    for (const it of selected) {
+      if ((it.type === 'image' && !getImage(it.src)) || (it.type === 'tex' && !texImage(it.tex,it.color,it.fs).img)) {
+        toast('Дождитесь загрузки изображения или формулы'); return;
+      }
+      const [x,y,r,b] = worldBox(it);
+      left = Math.min(left,x); top = Math.min(top,y);
+      right = Math.max(right,r); bottom = Math.max(bottom,b);
+    }
+    const w = right-left+2*pad, h = bottom-top+2*pad;
+    if (!(w>0 && h>0 && Number.isFinite(w+h))) { toast('Нет видимой области'); return; }
+    const scale = Math.min(4096 / Math.max(w,h), Math.max(2, S.view.z * DPR));
+    const c = el('canvas', { width: Math.ceil(w*scale), height: Math.ceil(h*scale) });
+    const cx = c.getContext('2d');
+    if (!transparent) { cx.fillStyle = '#fff'; cx.fillRect(0,0,c.width,c.height); }
+    cx.setTransform(scale,0,0,scale,(pad-left)*scale,(pad-top)*scale);
+    for (const it of selected) drawItem(cx,it,null,scale);
+    return c;
+  }
+  const CLIP_MARK = 'doska-items:';
+  function serializeSelection(selection) {
+    return CLIP_MARK + JSON.stringify(selection.map(it => {
+      const {page,z,...obj} = clean(it);
+      return obj;
+    }));
+  }
+  function clipboardFormats(selection) {
+    const data = serializeSelection(selection);
+    const plain = selection.every(it=>it.type==='text') ? selection.map(it=>it.text).join('\n') : null;
+    const span = document.createElement('span');
+    span.dataset.lodl = data;
+    span.textContent = plain || '\u200b';
+    return {data, plain, html:span.outerHTML};
+  }
+  async function copyToClipboard() {
+    const selection = visibleSelection();
+    if (!selection.length) { toast('Нет видимых объектов'); return; }
+    const {data,plain,html} = clipboardFormats(selection);
+    try {
+      const formats = {'text/html':new Blob([html], {type:'text/html'})};
+      if (plain !== null) {
+        formats['text/plain'] = new Blob([plain], {type:'text/plain'});
+      } else {
+        const preview = selectedPicture(selection, true);
+        if (preview) formats['image/png'] = new Promise(resolve=>preview.toBlob(resolve,'image/png'));
+      }
+      await navigator.clipboard.write([new ClipboardItem(formats)]);
+      toast('Выделение скопировано');
+    } catch {
+      try { await navigator.clipboard.writeText(plain ?? data); toast('Выделение скопировано'); }
+      catch { toast('Не удалось скопировать. Нажмите ' + (isMac ? '⌘C' : 'Ctrl+C')); }
+    }
+  }
+  function saveSelection() {
+    const c = selectedPicture();
+    if (c) c.toBlob(blob => {
+      if (blob) download(blob, 'Lodl — выделение ' + stamp() + '.png');
+      else toast('Не удалось создать картинку');
+    },'image/png');
+  }
+  function selectionMore(e) {
+    const anchor = e.currentTarget;
+    if (document.querySelector('.selection-more')) { closePopovers(); return; }
+    const action = (ic, label, f) => el('button', { class: 'mi', onclick: () => {
+      closePopovers();
+      if (!S.sel.size) return;
+      f();
+    } }, el('span', { class: 'mi-l' }, icon(ic), label));
+    const p = popover(anchor, [
+      action('copy', 'Дублировать', duplicate),
+      action('savePng', 'Сохранить PNG', saveSelection),
+    ], 'right');
+    p.classList.add('selection-more');
+    p.place();
+    if (!e.detail) p.querySelector('button').focus();
+  }
   function updateSelBar() {
     const its = [...S.sel].map((id) => items.get(id)).filter(Boolean);
-    if (!its.length || editorOpen) { selBar.hidden = true; selBar.dataset.key = ''; return; }
+    if (!its.length || editorOpen) {
+      if (document.querySelector('.selection-more')) closePopovers();
+      selBar.hidden = true; selBar.dataset.key = ''; return;
+    }
     const key = (S.shapeEdit || '') + its.map((i) => `${i.id}${i.locked}${i.lockEdit || ''}${i.fill}${i.dash}${i.kind}${i.flip}${i.w}${i.h}${i.type === 'poly' && Array.isArray(i.pts) ? i.pts.map((q) => (+q[0]).toFixed(1) + ',' + (+q[1]).toFixed(1)).join(';') : i.pts ? i.pts.length : ''}`).join('|');
     if ((selBar.dataset.key === key || selBar._dragging) && !selBar.hidden) { selBar._sync?.(); placeSelBar(); return; } // ничего не поменялось — не трогаем (не мигает)
+    if (document.querySelector('.selection-more')) closePopovers();
     selBar.dataset.key = key; selBar.innerHTML = '';
     selBar._sync = null;
     const sk = selSizeKind(its);
@@ -4135,14 +4371,18 @@ function startBoard(room) {
     }
     const acts = selectionActions(its);
     acts.forEach((a, i) => {
-      selBar.append(el('button', { class: 'ibtn sq ' + a.cls, title: a.label + ((a.title || '').match(/(Ctrl\S*|Shift\+\S+|Delete)$/) ? ' (' + a.title.match(/(Ctrl\S*|Shift\+\S+|Delete)$/)[1] + ')' : ''), onclick: (e) => { e.stopPropagation(); a.f(e); } }, el('span', { class: 'ic', html: actIcon(a.ic) })));
+      const btn = el('button', { class: 'ibtn sq ' + a.cls, title: a.label + ((a.title || '').match(/(Ctrl\S*|Shift\+\S+|Delete)$/) ? ' (' + a.title.match(/(Ctrl\S*|Shift\+\S+|Delete)$/)[1] + ')' : '') }, el('span', { class: 'ic', html: actIcon(a.ic) }));
+      if (a.ic === 'plus' || a.ic === 'minus') bindScale(btn,a.ic==='plus');
+      else btn.onclick = e => { e.stopPropagation(); a.f(e); };
+      selBar.append(btn);
     });
+    selBar.append(el('button', { class: 'ibtn sq selection-details', title: 'Подробнее', 'aria-label': 'Подробнее', onclick: selectionMore }, icon('more')));
     selBar.hidden = false;
     placeSelBar();
   }
   // Панель — над выделенным, по центру; нет места сверху — под ним. Пока двигаешь или тянешь — спрятана.
   function placeSelBar() {
-    if (selBar.hidden) return;
+    if (selBar.hidden || holdingScale) return;
     const ov = S.ov;
     const busy = (ov && (ov.dx || ov.dy || (ov.k ?? 1) !== 1 || (ov.kx ?? 1) !== 1 || (ov.ky ?? 1) !== 1)) || (gesture && gesture.drawScreen);
     // после кнопок «Уменьшить» / «Увеличить» панель стоит, где стояла: иначе она перепрыгнет вниз или вверх и кнопка уйдёт из-под пальца
@@ -4174,6 +4414,15 @@ function startBoard(room) {
     if (lo <= hi) left = clamp(left, lo, hi);
     // фигура на экране — панель тоже целиком на экране; уходит за край только вместе с фигурой
     else if (x1 > leftLimit && x0 < rightLimit) left = clamp(left, leftLimit, Math.max(leftLimit, rightLimit - w));
+    // On a phone the two side columns can cover the first and last actions
+    // when the selected worksheet fills the screen.
+    if (document.body.classList.contains('side-columns')) {
+      for (const bar of [topLeft,topRight]) {
+        const r = bar.getBoundingClientRect();
+        if (left < r.right+6 && left+w > r.left-6 && top < r.bottom+8 && r.bottom+8+h <= bottomLimit)
+          top = r.bottom+8;
+      }
+    }
     selBar.style.left = Math.round(left) + 'px';
     selBar.style.top = Math.round(top) + 'px';
     selBar.classList.remove('away');
@@ -4220,19 +4469,21 @@ function startBoard(room) {
     const row = (ic, label, f, cls = '', hint) => el('button', { class: 'mi ' + cls, onclick: () => { closePopovers(); f(); } }, el('span', { class: 'mi-l' }, el('span', { class: 'ic', html: actIcon(ic) }), label), hint ? el('span', { class: 'hint' }, hint) : null);
     const quickTools = row('pen', 'Быстрые инструменты', () => radialMenu(sx, sy));
     const insertFile = row('image', 'Вставить изображение или PDF…', () => pickFile([wx, wy]));
+    const paste = row('clipboard', 'Вставить', () => pasteAt([wx,wy]), 'paste-here', isMac ? '⌘V' : 'Ctrl+V');
+    paste.pastePoint = {at:[wx,wy],page:S.page};
     if (hit) {
       if (!S.sel.has(hit.id)) S.sel = new Set([hit.id]);
       if (S.tool !== 'select') setTool('select', { noToggle: true });
       invalidate();
       const its = [...S.sel].map((id) => items.get(id)).filter(Boolean);
-      const actions = [insertFile, ...selectionActions(its).map((a) => row(a.ic, a.label, a.f, a.cls))];
+      const actions = [paste, insertFile, ...selectionActions(its).map((a) => row(a.ic, a.label, a.f, a.cls))];
       actions.splice(Math.floor(actions.length / 2), 0, quickTools);
       popoverAt(sx, sy, [el('div', { class: 'mh' }, its.length === 1 ? itemName(its[0]) : `Выделено: ${its.length}`), ...actions], quickTools);
     } else {
       popoverAt(sx, sy, [
         el('div', { class: 'mh' }, 'Доска'),
         row('select', 'Выделить всё на листе', () => { setTool('select', { noToggle: true }); S.sel = new Set(pageItems().filter((i) => !i.locked && !hiddenByShade(i)).map((i) => i.id)); invalidate(); }, '', 'Ctrl+A'),
-        insertFile,
+        paste, insertFile,
         row('tex', 'Формулу сюда', () => openTexEditor(null, wx, wy), '', 'F'),
         quickTools,
         row('graph', 'График сюда', () => openGraphEditor(null, wx, wy), '', 'G'),
@@ -4265,6 +4516,9 @@ function startBoard(room) {
     invalidate(); selBar.dataset.key = '';
   }
   function setColor(c) {
+    clearingFill = false;
+    const filled = freshFill();
+    if (filled) paintFill(filled,c);
     const jd = justDrawnItem();
     if (S.sel.size || jd) {
       act(() => {
@@ -4280,6 +4534,9 @@ function startBoard(room) {
 
   // ---------- инструменты и клавиши ----------
   function setTool(t, opts = {}) {
+    if (t !== 'bucket') clearingFill = false;
+    if (t !== S.tool) lastFill = null;
+    if (t === 'bucket' && S.tool !== t) prefs.penColor = currentColor();
     if (t === 'image') { pickFile(null); return; }
     if (t === 'laser' && S.tool === 'laser' && !opts.noToggle) t = laserReturnTool;
     if (t === 'laser' && S.tool !== 'laser') {
@@ -4358,6 +4615,7 @@ function startBoard(room) {
   let sizePaint = null;
   const dotPx = (k, v) => clamp(k === 'text' ? v * 0.35 : k === 'eraser' ? v * 0.3 : v * (k === 'hl' ? 0.55 : 1.4), 2, 20);
   function openSizePop(tool, anchor) {
+    if (tool === 'bucket') return bucketOptions(anchor);
     const k = SIZE_OF[tool]; const c = SIZE_CFG[k];
     let gp = null;
     const pick = () => { if (S.tool !== tool && !(S.sel.size && S.tool === 'select')) { setTool(tool, { noToggle: true }); groupPop = gp; } };
@@ -4412,7 +4670,10 @@ function startBoard(room) {
     const tgt = e.target;
     if (tgt && (tgt.tagName === 'INPUT' || tgt.tagName === 'TEXTAREA' || tgt.isContentEditable)) return;
     // пока открыто окно, клавиши доски не работают: окно закрывается Escape, а не исчезает доска под ним
-    if (document.querySelector('.modal, .am-back:not(.out), .hp, .rp')) return;
+    if (document.querySelector('.modal, .am-back:not(.out), .hp')) return;
+    if (e.key === 'Escape' && document.querySelector('.selection-more')) {
+      closePopovers(); selBar.querySelector('.selection-details')?.focus(); return;
+    }
     const ctrl = e.ctrlKey || e.metaKey;
     // e.code не зависит от раскладки: русская раскладка тоже работает
     let k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
@@ -4506,42 +4767,125 @@ function startBoard(room) {
   window.addEventListener('gesturestart', (e) => e.preventDefault());
 
   // ---------- буфер обмена, перетаскивание ----------
-  const CLIP_MARK = 'doska-items:';
-  window.addEventListener('copy', (e) => {
-    if (isTyping(e) || !S.sel.size) return;
-    const data = [...S.sel].map((id) => items.get(id)).filter(Boolean).map(({ _pts, _path, _lb, _tm, ...r }) => r);
-    e.clipboardData.setData('text/plain', CLIP_MARK + JSON.stringify(data)); e.preventDefault();
+  for (const event of ['copy','cut']) window.addEventListener(event, e => {
+    if (isTyping(e) || !S.sel.size || !e.clipboardData) return;
+    const selection = visibleSelection();
+    if (!selection.length) return;
+    const {data,plain,html} = clipboardFormats(selection);
+    e.clipboardData.setData('text/html', html);
+    e.clipboardData.setData('text/plain', plain ?? data);
+    e.preventDefault();
+    if (event === 'cut') {
+      act(() => { for (const it of selection) if (!it.locked) yItems.delete(it.id); });
+      S.sel.clear(); invalidate();
+    }
   });
-  window.addEventListener('cut', (e) => {
-    if (isTyping(e) || !S.sel.size) return;
-    const data = [...S.sel].map((id) => items.get(id)).filter(Boolean).map(({ _pts, _path, _lb, _tm, ...r }) => r);
-    e.clipboardData.setData('text/plain', CLIP_MARK + JSON.stringify(data)); e.preventDefault(); deleteSelection();
+  function lodlPayload(html) {
+    if (!html || !html.includes('data-lodl=')) return '';
+    const template = document.createElement('template');
+    template.innerHTML = html;
+    const data = template.content.querySelector('span[data-lodl]')?.dataset.lodl;
+    return data?.startsWith(CLIP_MARK) ? data : '';
+  }
+  function validClipboardItem(it) {
+    if (!it || !Number.isFinite(it.x) || !Number.isFinite(it.y) ||
+        (it.s != null && !(Number.isFinite(it.s) && it.s>0))) return false;
+    switch (it.type) {
+      case 'region': return Number.isFinite(it.w) && Number.isFinite(it.h) && Array.isArray(it.rings) &&
+        it.rings.length>0 && it.rings.every(r=>Array.isArray(r) && r.length>=6 && r.length%2===0 && r.every(Number.isFinite));
+      case 'stroke': return Array.isArray(it.pts) && it.pts.length >= 3 && it.pts.length%3===0 && it.pts.every(Number.isFinite);
+      case 'poly': return Array.isArray(it.pts) && it.pts.length>0 && it.pts.every(p=>Array.isArray(p) && Number.isFinite(p[0]) && Number.isFinite(p[1]));
+      case 'text': return typeof it.text==='string';
+      case 'tex': return typeof it.tex==='string';
+      case 'line': case 'arrow': return [it.x1,it.y1,it.x2,it.y2].every(Number.isFinite);
+      case 'image': case 'note': case 'graph': case 'shade': case 'fig': case 'rect': case 'ellipse':
+        return Number.isFinite(it.w) && Number.isFinite(it.h) && (it.type!=='image' || typeof it.src==='string');
+      default: return false;
+    }
+  }
+  // Both paste gestures use the same insertion rules. Prefer an actual file
+  // over alternate encodings of that same clipboard item (HTML, URL, text).
+  let pendingPaste = null;
+  const clearPaste = () => { pendingPaste = null; };
+  window.addEventListener('pointerdown', clearPaste, true);
+  window.addEventListener('keydown', e => { if (e.key === 'Escape') clearPaste(); }, true);
+  const pasteFileType = type => type.startsWith('image/') || type === 'application/pdf';
+  function plainHTML(html) {
+    if (!html) return '';
+    const template = document.createElement('template');
+    template.innerHTML = html;
+    for (const n of template.content.querySelectorAll('script,style,noscript')) n.remove();
+    for (const n of template.content.querySelectorAll('br,div,p,li,tr')) n.after('\n');
+    return template.content.textContent.trim();
+  }
+  async function pasteAt(at) {
+    const page = S.page;
+    const files = [], texts = [];
+    const guidePaste = () => {
+      if (page !== S.page) return;
+      pendingPaste = { at, page, until:Date.now()+15000 };
+      toast('Для вставки сюда нажмите ' + (isMac ? '⌘V' : 'Ctrl+V'), 5000, 'paste-guide');
+    };
+    try {
+      if (navigator.clipboard?.read) {
+        for (const item of await navigator.clipboard.read()) {
+          if (item.types.includes('text/html')) {
+            const native = lodlPayload(await (await item.getType('text/html')).text());
+            if (native) {
+              if (page === S.page) await pasteContent(at,[],native);
+              return;
+            }
+          }
+          const type = item.types.find(pasteFileType);
+          if (type) { files.push(await item.getType(type)); continue; }
+          const fmt = ['text/plain','text/uri-list','text/html'].find(t=>item.types.includes(t));
+          if (fmt) {
+            const text = await (await item.getType(fmt)).text();
+            texts.push(fmt === 'text/html' ? plainHTML(text) : text);
+          }
+        }
+      } else if (navigator.clipboard?.readText) texts.push(await navigator.clipboard.readText());
+      else throw Error('Clipboard unavailable');
+    } catch { return guidePaste(); }
+    if (page === S.page) await pasteContent(at, files, texts.join('\n'));
+  }
+  window.addEventListener('paste', async e => {
+    const dt = e.clipboardData;
+    if (!dt || isTyping(e)) return;
+    e.preventDefault();
+    const menuPoint = document.querySelector('.paste-here')?.pastePoint;
+    const at = menuPoint?.page === S.page ? menuPoint.at
+      : pendingPaste?.page === S.page && Date.now() < pendingPaste.until ? pendingPaste.at
+      : hover ? toWorld(hover.sx, hover.sy) : toWorld(W / 2, H / 2);
+    toasts.querySelector('[data-key="paste-guide"]')?.remove();
+    clearPaste();
+    closePopovers();
+    const html = dt.getData('text/html');
+    const native = lodlPayload(html);
+    await pasteContent(at, native ? [] : [...dt.files], native || dt.getData('text/plain') || dt.getData('text/uri-list') || plainHTML(html));
   });
-  window.addEventListener('paste', async (e) => {
-    if (isTyping(e)) return;
-    const dt = e.clipboardData; if (!dt) return;
-    const at = hover ? toWorld(hover.sx, hover.sy) : toWorld(W / 2, H / 2);
-    const files = [...dt.files];
-    if (files.length) { e.preventDefault(); await insertFiles(files, at); return; }
-    const text = dt.getData('text/plain');
+  async function pasteContent(at, files, text) {
+    const supported = files.filter(f=>pasteFileType(f.type) || /\.pdf$/i.test(f.name));
+    if (supported.length) { await insertFiles(supported, at); return; }
     if (text && text.startsWith(CLIP_MARK)) {
-      e.preventDefault();
-      let arr; try { arr = JSON.parse(text.slice(CLIP_MARK.length)); } catch { return; }
+      let arr; try { arr = JSON.parse(text.slice(CLIP_MARK.length)); } catch {}
+      if (!Array.isArray(arr) || !arr.length || !arr.every(validClipboardItem)) {
+        toast('Не удалось прочитать объекты Lodl'); return;
+      }
       let b = [Infinity, Infinity]; for (const it of arr) { b = [Math.min(b[0], it.x), Math.min(b[1], it.y)]; }
       let ids = [], z = zTop(S.page);
       act(() => { ids = cloneItems(arr.map((it, k) => ({ ...it, id: it.id || 'c' + k })), (it) => ({ page: S.page, z: z++, x: it.x - b[0] + at[0], y: it.y - b[1] + at[1] })); });
       setTool('select', { noToggle: true }); S.sel = new Set(ids); invalidate();
     } else if (text && text.trim()) {
-      e.preventDefault();
       const id = uid();
       // длинные строки из буфера переносим по словам, чтобы текст не уходил в одну бесконечную строку
       const wrap = (line) => { const out = []; let cur = ''; for (const w of line.split(/(\s+)/)) { if ((cur + w).length > 70 && cur.trim()) { out.push(cur.trimEnd()); cur = w.trimStart(); } else cur += w; } out.push(cur); return out.join('\n'); };
       const txt = text.slice(0, 5000).replace(/\r\n?/g, '\n').split('\n').map((l) => (l.length > 70 ? wrap(l) : l)).join('\n');
       act(() => addItem({ id, type: 'text', page: S.page, z: zTop(S.page), x: at[0], y: at[1], s: 1, fs: sz('text'), color: prefs.penColor, text: txt }));
       setTool('select', { noToggle: true }); S.sel = new Set([id]); invalidate();
-    }
-  });
-  const isTyping = (e) => { const t = document.activeElement; return t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA'); };
+    } else toast('Буфер пуст или формат не поддерживается. Вставьте текст, изображение или PDF.',4000);
+  }
+  const isTyping = (e) => { const t = document.activeElement; return t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable || t.closest('.modal, .am-back, .hp')); };
   window.addEventListener('dragover', (e) => e.preventDefault());
   window.addEventListener('drop', async (e) => {
     e.preventDefault();
@@ -4561,14 +4905,17 @@ function startBoard(room) {
   function pickFile(at) { pickAt = at; fileIn.click(); }
   let insertBatch = false;
   async function insertFiles(files, at) {
+    const page = S.page;
     S.sel = new Set(); insertBatch = true;
-    try { let k = 0; for (const f of files) { await insertFile(f, [at[0] + k * 30, at[1] + k * 30]); k++; } } finally { insertBatch = false; }
+    try { let k = 0; for (const f of files) { if (S.page !== page) break; await insertFile(f, [at[0] + k * 30, at[1] + k * 30]); k++; } } finally { insertBatch = false; }
   }
   async function insertFile(f, at, center = false) {
+    const page = S.page;
     if (f.type === 'application/pdf' || /\.pdf$/i.test(f.name)) return insertPdf(f, center ? [at[0] - 450, at[1] - 300] : at);
     if (!f.type.startsWith('image/')) { toast('Этот тип файла не поддерживается: ' + (f.name || f.type)); return; }
     let img;
     try { img = await compressImage(f, 1800); } catch { toast(`Не удалось открыть картинку «${f.name || 'без имени'}». Похоже, файл повреждён.`, 4000); return; }
+    if (S.page !== page) return;
     const { src, w, h } = img;
     const maxW = (W * 0.55) / S.view.z, maxH = (H * 0.6) / S.view.z;
     const k = Math.min(1, maxW / w, maxH / h);
@@ -4592,6 +4939,7 @@ function startBoard(room) {
     return { src, w, h };
   }
   async function insertPdf(f, at) {
+    const destination = S.page;
     try {
       const pdfjs = await import('./pdf.js');
       const pdf = await pdfjs.load(await f.arrayBuffer());
@@ -4605,6 +4953,7 @@ function startBoard(room) {
         const c = document.createElement('canvas'); c.width = Math.round(vp.width); c.height = Math.round(vp.height);
         const cx = c.getContext('2d'); cx.fillStyle = '#fff'; cx.fillRect(0, 0, c.width, c.height);
         await page.render({ canvasContext: cx, viewport: vp }).promise;
+        if (S.page !== destination) return;
         let src = c.toDataURL('image/webp', 0.82); if (!src.startsWith('data:image/webp')) src = c.toDataURL('image/jpeg', 0.85);
         const w = 900, h = (900 * c.height) / c.width; const id = uid(); ids.push(id);
         act(() => addItem({ id, type: 'image', page: S.page, z: zTop(S.page), x: at[0], y, s: 1, w, h, src, locked: true }));
@@ -4804,7 +5153,8 @@ function startBoard(room) {
       if (!anchor.isConnected && p.dataset.grp) anchor = toolbar.querySelector(`[data-grp="${p.dataset.grp}"]`) || anchor;
       if (!anchor.isConnected) return;
       const r = anchor.getBoundingClientRect(); const pr = p.getBoundingClientRect();
-      const side = toolbar.contains(anchor) ? (prefs.barPos || 'top') : 'top';
+      const flip = selBar.contains(anchor) && H - r.bottom < pr.height + 16 && r.top > H - r.bottom;
+      const side = toolbar.contains(anchor) ? (prefs.barPos || 'top') : flip ? 'bottom' : 'top';
       // окна у панели инструментов — по центру своей кнопки (у края экрана сдвигаются, чтобы не обрезаться)
       const onBar = toolbar.contains(anchor);
       const midX = r.left + r.width / 2 - pr.width / 2, midY = r.top + r.height / 2 - pr.height / 2;
@@ -4823,7 +5173,7 @@ function startBoard(room) {
     p.addEventListener('pointerdown', (e) => e.stopPropagation());
     setTimeout(() => document.addEventListener('pointerdown', function h(e) {
       if (!document.body.contains(p)) { document.removeEventListener('pointerdown', h, true); return; }
-      if (p.contains(e.target)) return;
+      if (p.contains(e.target) || (p.classList.contains('selection-more') && anchor.contains(e.target))) return;
       // щелчок по кнопке, у которой открыто это окно, его не закрывает (окно закрывается, когда уводишь курсор)
       if (p.dataset.grp && e.target.closest && e.target.closest(`[data-grp="${p.dataset.grp}"]`)) return;
       p.remove(); popovers.delete(p); if (groupPop && groupPop.el === p) closeGroupPop();
@@ -4845,7 +5195,7 @@ function startBoard(room) {
   };
   // Порядок по умолчанию: ладонь, выделение, ручки (основная, пунктир, маркер), ластик | фигуры | текст, формула, график, картинка | цвета.
   // Каждый может поменять порядок и спрятать лишнее: меню → «Кнопки на панели…» (хранится в этом браузере).
-  const BAR_DEFAULT = ['hand', 'select', 'pen', 'dpen', 'hl', 'eraser', '|', '@shapes', '|', 'text', 'tex', 'graph', 'image', 'laser'];
+  const BAR_DEFAULT = ['hand', 'select', 'pen', 'dpen', 'hl', 'eraser', 'bucket', '|', '@shapes', '|', 'text', 'tex', 'graph', 'image', 'laser'];
   const barOrder = () => {
     const known = new Set(BAR_DEFAULT.filter((b) => b !== '|'));
     let ord = Array.isArray(prefs.barOrder) ? prefs.barOrder.filter((b) => b === '|' || known.has(b)) : BAR_DEFAULT.slice();
@@ -4864,6 +5214,7 @@ function startBoard(room) {
   }
   const toolDef = (id) => TOOLS.find((t) => t.id === id);
   function toolIcon(id) {
+    if (id === 'bucket' && clearingFill) return 'bucketOff';
     if (id === 'eraser' && prefs.eraserPrecise) return 'eraserPrecise';
     return id;
   }
@@ -4999,19 +5350,20 @@ function startBoard(room) {
         continue;
       }
       const t = toolDef(b);
+      const hasOptions = !!SIZE_OF[t.id] || t.id === 'bucket';
       const tb = el('button', {
         class: 'tbtn' + (S.tool === t.id ? ' on' : ''), title: `${t.name} (${t.key})${t.id === 'laser' ? ' — ' + t.hint : ''}`, 'aria-label': t.name, 'data-grp': 'size:' + t.id,
         // повторный щелчок по выбранному перу/ластику/тексту — открыть толщину
         onclick: () => {
           clearTimeout(hoverTimer);
           const wasOn = S.tool === t.id;
-          if (!wasOn || !SIZE_OF[t.id]) setTool(t.id); // V ещё раз — лассо, как раньше
+          if (!wasOn || !hasOptions) setTool(t.id); // V ещё раз — лассо, как раньше
           // пером и пальцем: первое касание — только выбрать инструмент, окно толщины — по второму касанию
-          if (SIZE_OF[t.id] && !popOpen('size:' + t.id) && (wasOn || !penTapNow)) { const nb = toolbar.querySelector(`[data-grp="size:${t.id}"]`) || tb; openSizePop(t.id, nb); }
+          if (hasOptions && !popOpen('size:' + t.id) && (wasOn || !penTapNow)) { const nb = toolbar.querySelector(`[data-grp="size:${t.id}"]`) || tb; openSizePop(t.id, nb); }
         },
       }, icon(toolIcon(t.id)));
       if (t.id !== 'image') tb.setAttribute('aria-pressed', String(S.tool === t.id));
-      if (SIZE_OF[t.id]) {
+      if (hasOptions) {
         tb.addEventListener('pointerenter', (e) => {
           if (e.pointerType !== 'mouse' || popOpen('size:' + t.id)) return;
           clearTimeout(hoverTimer); hoverTimer = setTimeout(() => { if (tb.isConnected && tb.matches(':hover') && !gesture) openSizePop(t.id, tb); }, HOVER_MS); // только если курсор всё ещё на кнопке
@@ -5199,7 +5551,6 @@ function startBoard(room) {
       item('Лист картинкой (PNG)', exportPng),
       item('Все листы в PDF', exportPdf),
       el('div', { class: 'mh' }, 'Лист'),
-      item('Повтор урока', lessonReplay),
       ACCOUNTS ? item(el('span', { class: 'mi-l' }, 'История доски', proTag()), () => hist.open()) : null,
       ACCOUNTS ? item(el('span', { class: 'mi-l' }, 'Сохранить как шаблон…', proTag()), saveAsTemplate) : null,
       item('Показать всё на листе', fitContent, 'Shift+1'),
@@ -5261,10 +5612,11 @@ function startBoard(room) {
   const followBtn = el('button', { class: 'tbtn', title: 'Смотреть туда же, куда собеседник — Shift+F', onclick: () => toggleFollow() }, icon('eye'));
   const summonBtn = el('button', { class: 'tbtn', title: 'Позвать собеседника к себе — Shift+S', onclick: () => summon() }, icon('summon'));
   const zoomBtn = el('button', { class: 'zoom', title: 'Показать всё (Shift+1)', onclick: fitContent });
-  const exitBtn = el('button', { class: 'tbtn', 'aria-label': 'К списку досок', title: 'К списку досок (всё уже сохранено)', onclick: () => { location.hash = SERVER && !standaloneDemo ? 'boards' : 'home'; location.reload(); } }, icon('exit'));
+  const exitBtn = el('button', { class: 'tbtn', 'aria-label': 'К списку досок', title: 'К списку досок (всё уже сохранено)', onclick: () => { location.hash = fullHome ? 'boards' : 'home'; } }, icon('exit'));
   // Ссылка для собеседника: одна кнопка — ссылка на эту доску уже в буфере, остаётся вставить в мессенджер
-  const shareLink = () => location.protocol.startsWith('http') ? location.origin + location.pathname + '#r=' + room : null;
-  const shareBtn = el('button', { class: 'tbtn', title: 'Скопировать ссылку на доску для собеседника', onclick: () => {
+  const localPreview = !SERVER && ['127.0.0.1','localhost','[::1]'].includes(location.hostname);
+  const shareLink = () => !localPreview && location.protocol.startsWith('http') ? location.origin + location.pathname + '#r=' + room : null;
+  const shareBtn = el('button', { class: 'tbtn', title: localPreview ? 'Подключение к локальной демке' : 'Скопировать ссылку на доску для собеседника', onclick: () => {
     const l = shareLink();
     if (!l) { showConnect(); return; }
     navigator.clipboard.writeText(l).then(() => toast('Ссылка скопирована'), () => uiDialog({ title: 'Ссылка на доску', text: 'Скопируйте вручную: выделите и нажмите Ctrl+C.', readonlyText: l, ok: 'Закрыть', cancel: null }));
@@ -5324,7 +5676,7 @@ function startBoard(room) {
   }
   window.addEventListener('resize', () => requestAnimationFrame(placeMat));
   window.addEventListener('keydown', (e) => {
-    if (e.key !== 'Escape' || !mat || !mat.isOpen() || document.querySelector('.modal, .am-back:not(.out), .mat-menu')) return;
+    if (e.key !== 'Escape' || !mat || !mat.isOpen() || document.querySelector('.modal, .am-back:not(.out), .mat-menu, .selection-more')) return;
     e.preventDefault(); e.stopImmediatePropagation(); mat.close();
   }, true);
   document.addEventListener('pointerdown', (e) => {
@@ -5358,10 +5710,6 @@ function startBoard(room) {
       catch (e) { toast(e.status === 413 ? 'Шаблон слишком большой или место в облаке закончилось' : e.status === 402 ? 'Сохранять шаблоны можно с подпиской Про' : e.message || 'Не получилось сохранить шаблон', 4000); return; }
       toast('Шаблон сохранён', 3000);
     });
-  }
-  function lessonReplay() {
-    const its = pageItems().filter((it) => !hiddenByShade(it)); if (!its.length) { toast('Лист пустой, повторять нечего'); return; }
-    window.__replay = startReplay({ items: its, bg: yMeta.get('bg') || 'grid', title: pages().find((p) => p.id === S.page)?.name || '' });
   }
   // «Что нового»: окно со списком изменений. Кнопка сбоку видна сутки после выхода версии.
   function showRelease(rel = releaseFor(ACCOUNTS), pending = false) {
@@ -5545,7 +5893,7 @@ function startBoard(room) {
   }
   function showConnect() {
     const st = hub.status();
-    const link = location.protocol.startsWith('http') ? location.origin + location.pathname + '#r=' + room : null;
+    const link = shareLink();
     const copy = (txt, msg) => navigator.clipboard.writeText(txt).then(() => toast(msg), () => uiDialog({ title: 'Скопируйте вручную', text: 'Браузер не разрешил автоматическое копирование. Выделите текст и нажмите Ctrl+C.', readonlyText: txt, ok: 'Закрыть', cancel: null }));
     const nameIn = el('input', { class: 'inp', value: prefs.name, maxlength: 30 });
     nameIn.addEventListener('change', () => { prefs.name = nameIn.value.trim(); savePrefs(); hub.broadcast(hub.helloMsg()); });
@@ -5568,7 +5916,9 @@ function startBoard(room) {
       el('div', { class: 'small muted' }, 'Мой код:'), out, el('button', { class: 'btn small', onclick: () => copy(out.value, 'Код скопирован') }, 'Копировать мой код'),
       el('div', { class: 'small muted' }, 'Код собеседника:'), inp, mmsg);
     modal('Подключение', [
-      el('div', { class: 'small muted' }, 'Отправьте этот код собеседнику: он открывает такой же файл доски и подключается по коду.'),
+      el('div', { class: 'small muted' }, localPreview
+        ? 'Эта демка работает на вашем компьютере. Для урока с другого устройства откройте lodl.ru и отправьте ссылку оттуда. Содержимое демки на сайт не переносится.'
+        : 'Отправьте этот код собеседнику: он открывает такой же файл доски и подключается по коду.'),
       el('div', { class: 'code' }, room.toUpperCase()),
       el('div', { class: 'row' },
         el('button', { class: 'btn primary', onclick: () => copy(room, 'Код скопирован') }, 'Копировать код'),
@@ -5593,8 +5943,6 @@ function startBoard(room) {
     gamma.oninput = () => { prefs.gamma = +gamma.value; savePrefs(); };
     thin.oninput = () => { prefs.thin = +thin.value; savePrefs(); };
     wheel.onchange = () => { prefs.wheel = wheel.value; savePrefs(); };
-    const edge = el('input', { type: 'checkbox', checked: prefs.edgePan });
-    edge.onchange = () => { prefs.edgePan = edge.checked; savePrefs(); };
     const pc = pad.getContext('2d'); let sbp = null, padReal = false;
     const draw = () => {
       pc.clearRect(0, 0, pad.width, pad.height);
@@ -5621,7 +5969,6 @@ function startBoard(room) {
         startPenRec(recBtn); recBtn.textContent = 'Остановить запись'; closeModalForRec?.();
       } }, penRec ? 'Остановить запись' : 'Записать перо'), el('span', { class: 'small muted' }, '20 секунд, сохранится файл')),
       el('label', {}, 'Колёсико', wheel),
-      el('label', { class: 'check' }, edge, 'Прокручивать доску у края экрана'),
       readout, pad,
       el('div', { class: 'small muted' }, 'Если точка не ставится при самом лёгком касании, сделайте мягче «Ощущение кончика» (Wacom → Tip Feel) или кривую давления в драйвере Huion/XP-Pen: порог касания решает драйвер, до браузера такие касания просто не доходят.'),
     ]);

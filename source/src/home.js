@@ -16,7 +16,53 @@ export function mountHome({ home, card, hint, legal, nameIn, tplBtn, search, fol
         <button>${icons.link}Подключиться</button>
       </div>
     </div>
-    <div class="flight-tools" role="group" aria-label="Панель инструментов"></div>`;
+    <svg class="flight-tools" aria-hidden="true" focusable="false" viewBox="0 0 612 84" fill="none">
+      <defs>
+        <pattern id="flight-hatch" width="17" height="10" patternUnits="userSpaceOnUse">
+          <path d="M-7 11 5 -1M-2 12 10 -1M4 11 16 -1M9 12 21 -1M15 12 27 -1" stroke="#5169f3" stroke-width="1.25"/>
+        </pattern>
+      </defs>
+      <path d="M5 68Q8 91 40 90L579 89Q606 88 607 72L584 65Z" fill="url(#flight-hatch)" opacity=".74"/>
+      <path d="M1 47Q0 3 28 2C113 -2 127 0 171 1S235 0 302 2C407 3 535 -3 582 1Q611 1 611 38Q614 81 584 82C478 86 415 82 332 83S102 81 26 83Q-2 84 1 47Z"
+        fill="#fff" stroke="#192975" stroke-width="2.1"/>
+      <path d="M-10 9Q14 2 62 2M11 -9Q0 35 4 91M-8 83Q29 85 106 81M527 2Q610 1 623 6M601 -10Q608 8 611 40L612 88M545 84Q602 83 624 77M18 5Q79 -3 189 2T432 1M9 76Q12 86 78 84L459 83"
+        stroke="#4b5ad5" stroke-width="1.35" opacity=".58"/>
+      <g stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+        <g transform="translate(16 16)">
+          <path d="M10 6Q26 16 42 27L29 29 38 43 31 47 22 32 15 42Q12 22 10 6Z"/>
+          <path class="fine" d="M9 5 40 27M14 41 22 31 30 47"/>
+        </g>
+        <g transform="translate(100 16)" stroke="#2449f6">
+          <path d="M6 46 10 32Q24 19 36 6Q40 1 43 5L48 10Q51 13 47 17L20 43Z"/>
+          <path d="M10 32 20 43M33 10 44 20M7 45 12 44 8 40Z"/>
+          <path class="fine" d="M12 35 36 12M18 40 41 18M39 6 36 10M41 6 37 12M44 8 39 14M46 11 42 16M46 14 44 17M6 48 10 31 34 8"/>
+        </g>
+        <g transform="translate(184 16)">
+          <path d="M5 31 29 7Q32 4 35 7L46 17Q49 20 46 23L24 45Q21 49 17 46L5 36Q2 33 5 31Z"/>
+          <path d="M14 22 32 37"/><path class="fine" d="M4 33 30 6M6 37 10 28M8 39 14 24M11 41 16 26M14 43 19 28M17 45 22 30M19 46 25 32M23 45 27 34M27 42 29 37"/>
+        </g>
+        <g transform="translate(268 16)">
+          <path d="M34 20V5Q18 4 4 5V34Q13 35 20 34"/>
+          <path d="M35 20C54 20 55 48 36 49S14 21 35 20Z"/>
+          <path class="fine" d="M2 5 35 4 34 19M5 3 4 36M22 30Q26 15 43 22"/>
+        </g>
+        <g transform="translate(352 16)">
+          <path d="M11 16 11 10Q27 11 41 10L41 16M26 11 26 41M19 41 33 41"/>
+          <path class="fine" d="M10 9 42 11M24 13 25 42M18 42 34 41"/>
+        </g>
+        <path d="M429 17Q431 40 430 67M430 20 431 65" stroke-width="2"/>
+        <g color="#2449f6" transform="translate(460 16)">
+          <path d="M26 6C51 6 54 44 27 46S-1 7 26 6Z" fill="currentColor" stroke-width="1.6"/>
+          <path d="M9 20 21 8M7 28 28 7M8 32 33 8M10 36 37 10M13 39 40 13M16 42 43 16M22 44 44 20M27 45 45 26M33 44 45 31"
+            stroke="white" opacity=".42" stroke-width="1.5"/>
+        </g>
+        <g color="#ff7b12" transform="translate(544 16)">
+          <path d="M26 6C51 6 54 44 27 46S-1 7 26 6Z" fill="currentColor" stroke-width="1.6"/>
+          <path d="M9 20 21 8M7 28 28 7M8 32 33 8M10 36 37 10M13 39 40 13M16 42 43 16M22 44 44 20M27 45 45 26M33 44 45 31"
+            stroke="white" opacity=".42" stroke-width="1.5"/>
+        </g>
+      </g>
+    </svg>`;
   const topBar = home.querySelector('.home-top');
   topBar.after(main);
 
@@ -362,61 +408,4 @@ export function mountHome({ home, card, hint, legal, nameIn, tplBtn, search, fol
   new MutationObserver(paintFolders).observe(folders,{childList:true});
   new MutationObserver(paintFolders).observe(list,{childList:true});
   paintFolders();
-
-  // A sketch in the margin. Selection is local to this toolbar.
-  const tools = main.querySelector('.flight-tools');
-  tools.innerHTML = `
-    <svg class="sketch-frame" aria-hidden="true" viewBox="0 0 612 84" preserveAspectRatio="none">
-      <defs>
-        <pattern id="flight-hatch" width="17" height="10" patternUnits="userSpaceOnUse">
-          <path d="M-7 11 5 -1M-2 12 10 -1M4 11 16 -1M9 12 21 -1M15 12 27 -1" stroke="#5169f3" stroke-width="1.25"/>
-        </pattern>
-      </defs>
-      <path d="M5 68Q8 91 40 90L579 89Q606 88 607 72L584 65Z" fill="url(#flight-hatch)" opacity=".74"/>
-      <path d="M1 47Q0 3 28 2C113 -2 127 0 171 1S235 0 302 2C407 3 535 -3 582 1Q611 1 611 38Q614 81 584 82C478 86 415 82 332 83S102 81 26 83Q-2 84 1 47Z"
-        fill="#fff" stroke="#192975" stroke-width="2.1"/>
-      <path d="M-10 9Q14 2 62 2M11 -9Q0 35 4 91M-8 83Q29 85 106 81M527 2Q610 1 623 6M601 -10Q608 8 611 40L612 88M545 84Q602 83 624 77M18 5Q79 -3 189 2T432 1M9 76Q12 86 78 84L459 83"
-        stroke="#4b5ad5" stroke-width="1.35" opacity=".58"/>
-    </svg>`;
-
-  const drawings = {
-    select: ['Стрелка', `<path d="M10 6Q26 16 42 27L29 29 38 43 31 47 22 32 15 42Q12 22 10 6Z"/>
-      <path class="fine" d="M9 5 40 27M14 41 22 31 30 47"/>`],
-    pen: ['Ручка', `<path d="M6 46 10 32Q24 19 36 6Q40 1 43 5L48 10Q51 13 47 17L20 43Z"/>
-      <path d="M10 32 20 43M33 10 44 20M7 45 12 44 8 40Z"/>
-      <path class="fine" d="M12 35 36 12M18 40 41 18M39 6 36 10M41 6 37 12M44 8 39 14M46 11 42 16M46 14 44 17M6 48 10 31 34 8"/>`],
-    eraser: ['Ластик', `<path d="M5 31 29 7Q32 4 35 7L46 17Q49 20 46 23L24 45Q21 49 17 46L5 36Q2 33 5 31Z"/>
-      <path d="M14 22 32 37"/><path class="fine" d="M4 33 30 6M6 37 10 28M8 39 14 24M11 41 16 26M14 43 19 28M17 45 22 30M19 46 25 32M23 45 27 34M27 42 29 37"/>`],
-    shapes: ['Фигуры', `<path d="M34 20V5Q18 4 4 5V34Q13 35 20 34"/>
-      <path d="M35 20C54 20 55 48 36 49S14 21 35 20Z"/>
-      <path class="fine" d="M2 5 35 4 34 19M5 3 4 36M22 30Q26 15 43 22"/>`],
-    text: ['Текст', `<path d="M11 16 11 10Q27 11 41 10L41 16M26 11 26 41M19 41 33 41"/>
-      <path class="fine" d="M10 9 42 11M24 13 25 42M18 42 34 41"/>`]
-  };
-  const rays = '<path class="rays" d="M-3 6 -9 0M3 1 0 -8M11 0 13 -8"/>';
-  const shading = '<path class="shading" d="M-6 34Q15 6 27 7L53 5Q63 7 59 20L40 46Q34 52 16 51L-3 53Q-12 51-6 34Z" fill="url(#flight-hatch)"/>';
-  function choice(group,label,content,selected) {
-    const b=button(tools,label,`<svg aria-hidden="true" viewBox="0 0 52 52">${content}${rays}</svg>`,()=>{
-      for(const other of tools.querySelectorAll('[data-group="'+group+'"]')){
-        other.setAttribute('aria-pressed',String(other===b));
-      }
-    });
-    b.dataset.group=group;
-    b.setAttribute('aria-pressed',String(selected));
-    return b;
-  }
-  for(const [id,[label,path]] of Object.entries(drawings)){
-    const b=choice('tool',label,shading+'<g class="sketch-mark">'+path+'</g>',id==='pen');
-    b.dataset.tool=id;
-  }
-  tools.insertAdjacentHTML('beforeend','<svg class="sketch-divider" aria-hidden="true" viewBox="0 0 6 54"><path d="M2 2Q4 25 3 52M3 5 4 50"/></svg>');
-  for(const [paint,label] of [['#2449f6','Синий'],['#ff7b12','Оранжевый']]){
-    const b=choice('color',label,`<g class="sketch-mark">
-      <path class="swatch-ring" d="M25 2C57 1 58 49 27 50S-6 3 25 2Z"/>
-      <path d="M26 6C51 6 54 44 27 46S-1 7 26 6Z" fill="currentColor" stroke-width="1.6"/>
-      <path d="M9 20 21 8M7 28 28 7M8 32 33 8M10 36 37 10M13 39 40 13M16 42 43 16M22 44 44 20M27 45 45 26M33 44 45 31"
-        stroke="white" opacity=".42" stroke-width="1.5"/>
-    </g>`,label==='Синий');
-    b.style.color=paint;
-  }
 }

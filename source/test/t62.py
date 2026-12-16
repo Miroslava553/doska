@@ -1,4 +1,4 @@
-# Материалы и повтор урока на доске (тестовая сборка, Про оформлен)
+# Материалы на доске (тестовая сборка, Про оформлен)
 from playwright.sync_api import sync_playwright
 import time
 OUT = '/tmp/claude-0/-home-claude/12fda196-4809-5a1d-8432-b3a634b3824b/scratchpad/'
@@ -39,10 +39,4 @@ with sync_playwright() as p:
     pg.wait_for_timeout(100); pg.screenshot(path=OUT + 'm3-drag.png'); pg.mouse.up(); pg.wait_for_timeout(800)
     pg.screenshot(path=OUT + 'm4-dropped.png')
     print('items', pg.evaluate("() => [...window.__doska.items.values()].map(i => i.type).join(',')"))
-    # повтор урока
-    pg.click('[title="Меню"], [data-tip="Меню"]'); pg.wait_for_timeout(300); pg.click('text=Повтор урока'); pg.wait_for_timeout(1800)
-    pg.screenshot(path=OUT + 'm5-replay.png')
-    pg.wait_for_timeout(2500); pg.screenshot(path=OUT + 'm6-replay2.png')
-    pg.keyboard.press('Escape'); pg.wait_for_timeout(400)
-    print('replay closed', pg.evaluate("() => !document.querySelector('.rp')"))
     print(errs); b.close()

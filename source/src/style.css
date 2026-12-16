@@ -461,6 +461,19 @@ kbd { font: 12px ui-monospace, Consolas, monospace; background: #f3f4f6; border:
 .selbar .isize .sz-range { width: 130px; }
 .selbar .isize .sz-val { font-size: 14px; }
 .selbar .isep { height: 28px; }
+.selection-more .mi { min-height: 42px; align-items: center; }
+.selection-more .mi-l { gap: 12px; }
+.bucket-shadow { align-items: center; min-height: 40px; }
+.bucket-modes { margin: 4px 4px 2px; }
+.bucket-modes .sz-mode { flex: 1 0 auto; min-height: 36px; }
+.bucket-check { display: grid; place-items: center; flex: none; width: 18px; height: 18px; border-radius: 5px; box-shadow: inset 0 0 0 1.5px var(--border, #b9c3d6); }
+.bucket-check > svg { display: block; width: 100%; height: 100%; stroke-width: 2.5; }
+.bucket-shadow[aria-checked=false] .bucket-check > svg { visibility: hidden; }
+.bucket-shadow[aria-checked=true] .bucket-check { color: white; background: var(--accent); box-shadow: none; }
+.selection-more .mi:first-child { color: #3553d7; background: var(--accent-soft); font-weight: 600; }
+.selection-more .mi:first-child:hover { background: #dfe7ff; }
+.selbar .scale-btn { touch-action: none; user-select: none; -webkit-touch-callout: none; }
+.selbar .scale-btn:active { background:var(--accent-soft); color:var(--accent); }
 
 @media (max-width: 600px) { .selbar { max-width: calc(100vw - 16px); flex-wrap: wrap; justify-content: center; row-gap: 2px; } }
 @media (max-width: 600px) { .sz-chips { flex-wrap: wrap; } .whatsnew { z-index: 3; } }

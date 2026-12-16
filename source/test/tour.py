@@ -34,8 +34,6 @@ with sync_playwright() as p:
     pg.keyboard.press('Escape'); pg.mouse.click(900, 600); pg.wait_for_timeout(200)
     pg.click('[data-tip="Меню"]'); pg.wait_for_timeout(200); pg.click('text=История доски'); pg.wait_for_timeout(1200); shot('16-history')
     pg.keyboard.press('Escape'); pg.wait_for_timeout(300)
-    pg.click('[data-tip="Меню"]'); pg.wait_for_timeout(200); pg.click('text=Повтор урока'); pg.wait_for_timeout(1500); shot('17-replay')
-    pg.keyboard.press('Escape'); pg.wait_for_timeout(300)
     pg.keyboard.press('Shift+/'); pg.wait_for_timeout(400); shot('18-help')
     pg.keyboard.press('Escape'); pg.wait_for_timeout(200)
     pg.click('.status, [data-tip^="Подключ"], .tr button:first-child'); pg.wait_for_timeout(500); shot('19-connect')

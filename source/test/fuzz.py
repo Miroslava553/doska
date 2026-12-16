@@ -45,7 +45,7 @@ CHECK = r"""() => {
   const se = document.scrollingElement; if (se && (se.scrollTop > 2 || se.scrollLeft > 2)) out.push('страница прокрутилась ' + se.scrollTop + ',' + se.scrollLeft);
   if (document.documentElement.scrollWidth > innerWidth + 2 && !document.querySelector('.home, .start-card')) out.push('ширина страницы больше экрана ' + document.documentElement.scrollWidth);
   // окна
-  const modals = [...document.querySelectorAll('.modal, .am-back:not(.out):not(.under), .hp, .rp')];
+  const modals = [...document.querySelectorAll('.modal, .am-back:not(.out):not(.under), .hp, .fragment-view')];
   const amv = document.querySelectorAll('.am-back:not(.out):not(.under)').length; if (amv > 1) out.push('видно сразу ' + amv + ' окна аккаунта');
   if (document.querySelectorAll('.modal').length > 2) out.push('открыто больше двух окон');
   const top = modals[modals.length - 1];

@@ -186,7 +186,25 @@ export function figFillPath(it) {
 }
 function paintFigFill(ctx, it) {
   const fp = it.fill && figFillPath(it); if (!fp) return;
-  ctx.save(); ctx.fillStyle = it.color; ctx.globalAlpha *= it.fo ?? 0.22; ctx.fill(fp); ctx.restore();
+  ctx.save(); ctx.fillStyle = it.fillColor || it.color; ctx.globalAlpha *= it.fo ?? 0.22; ctx.fill(fp);
+  if (it.faceShading && SOLID_KINDS.has(it.kind)) {
+    ctx.clip(fp);
+    if (it.kind === 'sphere') {
+      ctx.scale(it.w, it.h);
+      const g = ctx.createRadialGradient(.3,.25,.02,.4,.4,.64);
+      g.addColorStop(0,'#ffffff70'); g.addColorStop(.45,'#00000000'); g.addColorStop(1,'#00000080');
+      ctx.fillStyle = g; ctx.fillRect(0,0,1,1);
+    } else {
+      const {P, shadows} = solidView(it), opacity = ctx.globalAlpha;
+      ctx.fillStyle = '#000';
+      for (const {face,alpha} of shadows) {
+        ctx.beginPath();
+        for (const i of face) ctx.lineTo(...P[i]);
+        ctx.globalAlpha = opacity * alpha; ctx.fill();
+      }
+    }
+  }
+  ctx.restore();
 }
 export function drawFig(ctx, it) {
   const f = FIGS[it.kind]; if (!f) return;

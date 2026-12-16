@@ -17,7 +17,8 @@ for role in ('tutor', 'student'):
     top = pg.evaluate("() => [...document.querySelectorAll('.tr [data-tip], .tr button')].map(b => b.getAttribute('data-tip') || '').filter(Boolean).join(' | ')")
     pg.screenshot(path=OUT + f'site-{role}.png')
     pro_words = [w for w in ['Скрыть ответ', 'История доски', 'шаблон', 'Материал'] if w in sel + ctxm + menu + top]
-    print(role, 'Про на виду:', pro_words or 'нет', '| Повтор урока в меню:', 'Повтор урока' in menu)
+    assert 'Повтор урока' not in menu
+    print(role, 'Про на виду:', pro_words or 'нет')
     pg.goto('file:///home/claude/board/dist/site/index.html'); pg.wait_for_timeout(1000)
     print(role, 'главная: кнопка шаблонов', pg.locator('.tpl-btn:not([hidden])').count(), 'Про/Войти', pg.locator('button:has-text("Войти"), button:has-text("Про")').count(), errs)
     b.close()

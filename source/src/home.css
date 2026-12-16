@@ -53,65 +53,12 @@
 }
 .flight-main::before {content:"";order:1;flex:1;min-height:178px}
 .flight-tools {
-  order:2;position:relative;align-self:center;display:grid;align-items:stretch;
-  grid-template-columns:repeat(5,1fr) .26fr 1fr 1fr;
-  width:min(calc(100% - 24px),clamp(370px,36.55vw,640px));
-  aspect-ratio:612/84;min-height:50px;
-  box-sizing:border-box;
+  order:2;align-self:center;flex:none;pointer-events:none;user-select:none;
+  width:min(80%,clamp(310px,30.5vw,535px));height:auto;overflow:visible;
   margin:12px auto max(24px,env(safe-area-inset-bottom));
-  color:#0e1749;
+  color:#182765;opacity:.86;
 }
-.flight-tools .sketch-frame {
-  position:absolute;inset:0;width:100%;height:100%;
-  fill:none;overflow:visible;pointer-events:none;
-}
-.flight-tools button {
-  position:relative;display:grid;place-items:center;
-  border:0;background:transparent;color:inherit;min-width:0;
-  padding:0;cursor:pointer;touch-action:manipulation;
-  border-radius:35%;-webkit-tap-highlight-color:transparent;
-}
-.flight-tools button svg {
-  grid-area:1/1;width:63%;height:auto;overflow:visible;pointer-events:none;
-  fill:none;stroke:currentColor;stroke-width:3;stroke-linecap:round;stroke-linejoin:round;
-}
-.flight-tools .sketch-mark,.flight-tools .rays {transform-box:fill-box;transform-origin:center}
 .flight-tools .fine {stroke-width:1.2;opacity:.65}
-.flight-tools .sketch-divider {position:relative;width:6px;height:66%;margin:auto;fill:none;stroke:#182262;stroke-width:2;stroke-linecap:round}
-.flight-tools :is(.shading,.rays,.swatch-ring) {opacity:0}
-.flight-tools .shading {stroke:none;transform-origin:0 50%}
-.flight-tools .rays {stroke:#ff7912;stroke-width:3.3}
-.flight-tools .swatch-ring {stroke-width:2.6}
-.flight-tools [aria-pressed=true] {color:var(--blue)}
-.flight-tools [aria-pressed=true] .swatch-ring {opacity:1}
-.flight-tools [aria-pressed=true] .shading {opacity:.35}
-.flight-tools :is([data-tool=pen],[data-tool=eraser],[data-tool=select]) .sketch-mark path:first-child {fill:white}
-.flight-tools [data-tool=select] svg {width:60%}
-.flight-tools [data-tool=text] svg {width:62%}
-.flight-tools [data-group=color] svg {width:61%}
-@media (hover:hover) {
-  .flight-tools button[aria-pressed=false]:hover .shading {opacity:.22}
-  .flight-tools button[aria-pressed=false]:hover .swatch-ring {opacity:.36}
-}
-@media(prefers-reduced-motion:no-preference) {
-  .flight-tools button:active svg {transform:scale(.91)}
-  .flight-tools [aria-pressed=true] .sketch-mark {animation:flight-hop .44s ease-out}
-  .flight-tools [aria-pressed=true] .shading {animation:flight-shade .3s ease-out}
-  .flight-tools [aria-pressed=true] .rays {animation:flight-rays .52s ease-out}
-  @keyframes flight-hop {
-    0% {transform:scale(.89)}
-    34% {transform:translateY(-16%) rotate(-9deg) scale(1.08)}
-    64% {transform:translateY(3%) rotate(4deg) scale(.98)}
-    83% {transform:translateY(-3%) rotate(-1deg)}
-    100% {transform:none}
-  }
-  @keyframes flight-shade {from {clip-path:inset(0 100% 0 0)} to {clip-path:inset(0)}}
-  @keyframes flight-rays {
-    0%,12% {transform:translate(5px,5px) scale(.3);opacity:0}
-    30%,65% {transform:none;opacity:1}
-    100% {transform:translate(-3px,-4px);opacity:0}
-  }
-}
 
 .flight-modal {width:min(440px,94vw);max-height:85dvh;margin:auto;padding:24px;border:1px solid #dae1f6;border-radius:20px;box-shadow:0 18px 70px #15265222;color:var(--ink);overflow:auto}
 .flight-modal::backdrop {background:#101b403b;backdrop-filter:blur(4px)}
@@ -314,8 +261,8 @@
 .flight-undo .undo-ring::before {background:#101c49}
 .flight-undo .undo-num {color:white}
 @media (prefers-reduced-motion:no-preference) {
-  .flight button:not(.flight-tools button),.flight-undo button {transition:scale .18s ease,background-color .2s,box-shadow .2s}
-  .flight button:not(.flight-tools button,.bopen):active,.flight-undo button:active {scale:.95}
+  .flight button,.flight-undo button {transition:scale .18s ease,background-color .2s,box-shadow .2s}
+  .flight button:not(.bopen):active,.flight-undo button:active {scale:.95}
   .flight :is(.home-top,.flight-actions,.library,.flight-modal) button:not(.bopen):hover {box-shadow:0 4px 12px #203cad17}
   .flight :is(.home-top,.flight-actions,.library) button:is(:hover,:focus-visible) svg {animation:paper-lift .45s ease-out}
   .flight :is(.flight-actions button:first-child,.new-board):is(:hover,:focus-visible) svg {animation:plus-spin .45s ease-out}

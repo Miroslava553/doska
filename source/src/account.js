@@ -96,6 +96,16 @@ export function inCloud() { return ACCOUNTS && account() ? true : null; }
 
 // ---------- окна ----------
 const sheets = [];
+// При возврате на главную из кеша браузера не восстанавливаем окно входа.
+window.addEventListener('pageshow', event => {
+  if (!event.persisted || !document.querySelector('.flight-main')) return;
+  for (const s of [...sheets].reverse()) {
+    if (s.card.classList.contains('am-login')) {
+      s.close();
+      s.back.remove();
+    }
+  }
+});
 function sheet(card, { onClose, dark = false } = {}) {
   const back = el('div', { class: 'am-back' + (dark ? ' dark' : '') });
   // окно поверх другого окна: нижнее прячется, чтобы не просвечивать; уходящее окно убираем сразу, чтобы два не смешивались
@@ -662,13 +672,27 @@ function confirmCancel(after) {
 
 // ---------- возврат со страницы оплаты ----------
 // ЮKassa возвращает на сайт с ?pay=метка. Узнаём у сервера, чем кончилась оплата, и показываем результат.
+let subscriptionRequested = false;
 function payReturn() {
   const sp = new URLSearchParams(location.search);
   const id = sp.get('pay'), sub = sp.get('sub'), pro = sp.get('pro');
   if (!id && !sub && !pro) return;
-  history.replaceState(null, '', location.pathname + (LS.get('payFrom', '') || location.hash)); LS.set('payFrom', null);
+  // Приглашение на урок важнее параметров ссылки из письма.
+  if (/^#r=/i.test(location.hash)) return;
+  const back = id && LS.get('payFrom', '');
+  history.replaceState(null, '', location.pathname + (back || location.hash));
+  if (id) LS.set('payFrom', null);
   if (pro) { refreshAccount().then(() => openPro()); return; }
-  if (sub) { refreshAccount().then((a) => (a ? manageSub() : openLogin({ reason: 'Войдите, чтобы открыть подписку и оплату.', then: () => manageSub() }))); return; }
+  if (sub) {
+    subscriptionRequested = true;
+    refreshAccount().then(a => {
+      if (a && subscriptionRequested && !location.hash && !sheets.length && !document.querySelector('dialog[open]')) {
+        subscriptionRequested = false;
+        manageSub();
+      }
+    });
+    return;
+  }
   if (!/^[A-Za-z0-9_-]{8,64}$/.test(id)) return;
   const card = el('div', { class: 'am-card am-confirm' });
   const s = sheet(card);
@@ -719,7 +743,11 @@ export function accountControls() {
       ? el('button', { class: 'pro-pill on', onclick: () => manageSub() }, ic('sparkle'), el('span', { class: 'pp-long' }, 'Подписка и оплата'), el('span', { class: 'pp-short' }, 'Подписка'))
       : el('button', { class: 'pro-pill', onclick: () => openPro(), title: giftAvailable() ? 'Две недели Про бесплатно, без привязки карты' : null }, ic('sparkle'), 'Про',
         giftAvailable() && !LS.get('giftSeen', 0) ? el('span', { class: 'pp-dot', 'aria-label': 'Новое' }) : null));
-    if (!a) wrap.append(el('button', { class: 'acc-login', onclick: () => openLogin() }, 'Войти'));
+    if (!a) wrap.append(el('button', { class: 'acc-login', onclick: () => {
+      const sub = subscriptionRequested;
+      subscriptionRequested = false;
+      openLogin(sub ? { reason: 'Войдите, чтобы открыть подписку и оплату.', then: () => manageSub() } : {});
+    } }, 'Войти'));
     else { const b = el('button', { class: 'acc-btn', title: a.email, onclick: () => accountMenu(b) }, avatar(a)); wrap.append(b); }
   };
   const off = onAccount(paint);

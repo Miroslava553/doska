@@ -14,9 +14,8 @@ const bundle = async (accounts, server = false) => (await esbuild.build({
   target: ['chrome100', 'firefox100', 'safari15'], loader: { '.txt': 'text' }, legalComments: 'none',
   logLevel: 'warning', define: { 'import.meta.url': '""', __VERSION__: JSON.stringify(VERSION), __ACCOUNTS__: String(accounts), __SERVER__: String(server) }, supported: { 'top-level-await': false },
 })).outputFiles[0].text;
-// Тестовый файл — со входом и подпиской «понарошку». Сайт — без них, пока нет сервера (все возможности открыты).
-const ACC_TEST = process.env.NO_ACCOUNTS ? false : true;
-const jsTest = await bundle(ACC_TEST), jsSite = await bundle(false), jsLodl = await bundle(true, true);
+// Локальная демка всегда гостевая. Реальные аккаунты есть только в серверной сборке.
+const jsSite = await bundle(false), jsTest = jsSite, jsLodl = await bundle(true, true);
 const js = jsTest;
 const mathjax = fs.readFileSync('node_modules/mathjax/es5/tex-svg-full.js', 'utf8');
 const css = fs.readFileSync('src/style.css', 'utf8') + '\n' + fs.readFileSync('src/pro.css', 'utf8');
@@ -40,7 +39,10 @@ ${links || DATA_ICON}
 </body>
 </html>`;
 fs.mkdirSync('dist', { recursive: true });
-const html = page(jsTest);
+const homeCSS = fs.readFileSync('src/home.css', 'utf8');
+const art = fs.readFileSync('src/pages/flight-v1.png').toString('base64');
+const html = page(jsTest, '', homeCSS.replace('url(flight-v1.png)', 'url(data:image/png;base64,' + art + ')'))
+  .replace('<html lang="ru">', '<html lang="ru" data-lodl-home>');
 fs.writeFileSync('dist/doska.html', html);
 // Сайт для GitHub Pages: та же доска + файл версии
 fs.mkdirSync('dist/site', { recursive: true });
@@ -64,7 +66,7 @@ const SITE_ICONS = `
 <meta property="og:site_name" content="Lodl">
 <meta property="og:title" content="Lodl · онлайн-доска для занятий">
 <meta property="og:image" content="https://lodl.ru/icon-512.png">`;
-fs.writeFileSync('dist/lodl/index.html', page(jsLodl, SITE_ICONS, fs.readFileSync('src/home.css', 'utf8')));
+fs.writeFileSync('dist/lodl/index.html', page(jsLodl, SITE_ICONS, homeCSS));
 fs.writeFileSync('dist/lodl/version.json', JSON.stringify({ v: VERSION, notes: releaseFor(true) }));
 fs.copyFileSync('src/pages/flight-v1.png', 'dist/lodl/flight-v1.png');
 for (const f of ['terms.html', 'privacy.html', 'logo.png', 'favicon.ico', 'favicon.svg', 'icon-192.png', 'icon-512.png', 'apple-touch-icon.png', 'robots.txt', 'admin.html']) if (fs.existsSync('src/pages/' + f)) fs.copyFileSync('src/pages/' + f, 'dist/lodl/' + f);

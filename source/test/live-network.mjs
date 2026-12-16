@@ -147,6 +147,8 @@ try {
   // Model an ordered bottleneck AFTER the browser send buffer drains. Each side
   // sends 1.5 MB at 800 kB/s with 30 ms one-way latency, then begins writing.
   const pair=[a,b];
+  await checkLoss(a,b);
+  await checkIdle(a,b);
   await Promise.all(pair.map((p,i)=>p.ev(`{
     const ws=d.hub.relay.ws, send=ws.send.bind(ws);
     let flight=0;
@@ -541,6 +543,9 @@ try {
   assert.ok(await b.ev('d.S.follow'), 'eye enables following the other participant');
   await b.ev(`document.querySelector('${eye}').click()`);
   assert.equal(await b.ev('d.S.follow'),null);
+  await checkSelection(await browser());
+  await checkGuestHome(await browser());
+  await checkFillZoom(await browser());
   assert.deepEqual(errors,[]);
   console.log({directMs,backupMs,recoveryMs,committed:34,bulkBytes:3000000,chromeErrors:errors.length});
 } finally {
@@ -549,5 +554,485 @@ try {
   server.closeAllConnections();server.close();db.close();
   profiles.push(root);
   for(const d of profiles) await fs.rm(d,{recursive:true,force:true,maxRetries:4,retryDelay:200}).catch(()=>{});
+}
+
+async function checkIdle(a,b) {
+  const both=code=>Promise.all([a,b].map(p=>p.ev(code)));
+  const green=async()=> (await both("!!document.querySelector('.status.green') && d.hub.status().peers.length===1")).every(Boolean);
+  await until(green,'connected before idle test');
+  // Simulate missing just the initial identity, while encrypted traffic flows.
+  await a.ev("window.route=()=>[...d.hub.links].find(l=>l.kind==='relay');route().remote=null; d.hub.emitStatus()");
+  assert.equal(await green(),false);
+  const helloMs=await until(green,'recover missing hello without an edit',4500);
+  // A hidden browser can still process incoming events when its own periodic
+  // timers are throttled. Its partner must not infer a disconnection.
+  await b.ev("Object.defineProperty(document,'hidden',{value:true,configurable:true});d.hub.lastPeerPing=Date.now()+60000;void 0");
+  await sleep(10000);
+  assert.ok(await green(),'hidden peer replies without its own heartbeat timer');
+  assert.ok(await a.ev('Date.now()-route().lastRx<4000'));
+  await b.ev("delete document.hidden;document.dispatchEvent(new Event('visibilitychange'))");
+  // Keep the server pongs alive but interrupt both encrypted directions for
+  // longer than the old 20s timeout. Do not write, click or wake either tab.
+  await both(`{
+    const ws=d.hub.relay.ws, send=ws.send.bind(ws);
+    ws.send=data=>{if(typeof data==='string')send(data)};
+    window.restoreIdle=()=>{ws.send=send;return d.hub.relay.ws===ws};
+  }`);
+  await sleep(23000);
+  assert.deepEqual(await both("d.hub.status().delayed && !!document.querySelector('.status.yellow')"),[true,true]);
+  assert.deepEqual(await both('restoreIdle()'),[true,true]);
+  const idleRecoveryMs=await until(green,'both peers recover while idle',4500);
+  console.log({helloMs,idleRecoveryMs});
+}
+
+async function checkLoss(a,b) {
+  // Hide a saved object in a temporary eraser preview, then lose the only
+  // route before a commit or cancellation. Read the actual painted canvas.
+  const visible=()=>b.ev("(()=>{const c=document.querySelector('#cv-main');const p=c.getContext('2d').getImageData(522,223,1,1).data;return p[0]>215 && p[1]<40})()");
+  await a.ev(`{const [x,y]=d.toWorld(500,200);d.act(()=>d.addItem({id:'probe',type:'rect',page:d.S.page,x,y,w:70,h:50,s:1,z:5000,color:'#ff0000',size:4,fill:true,fo:1}))}`);
+  await until(visible,'probe visible',1800);
+  await a.ev("d.hub.broadcast({t:'pv',id:d.hub.me.id,page:d.S.page,hid:['probe']})");
+  await until(async()=>!await visible(),'temporary eraser');
+  await a.ev('d.hub.relay.ws.close()');
+  await until(()=>b.ev("!d.remotePv.size"),'preview released');
+  await until(visible,'object restored after lost eraser preview',900);
+  await until(()=>b.ev("d.hub.status().peers.some(p=>p.via.includes('relay'))"),'new pipe');
+  await sleep(600);
+  // Drop the final save or delete, even when nothing else is written.
+  const drop=()=>b.ev(`{
+    const pipe=[...d.hub.links].find(l=>l.kind==='relay').pipe, old=pipe.onmessage;
+    window.dropped=false;
+    pipe.onmessage=data=>{
+      if(data[0]===2){pipe.onmessage=old;window.dropped=true;return;}
+      old(data);
+    };
+  }`);
+  await drop();
+  await a.ev("void d.act(()=>d.doc.getMap('items').get('probe').set('size',10))");
+  const lostSave=await until(()=>b.ev("dropped && d.items.get('probe')?.size===10"),'lost final update',2300);
+  await drop();
+  await a.ev("void d.act(()=>d.doc.getMap('items').delete('probe'))");
+  const lostDelete=await until(()=>b.ev("dropped && !d.items.has('probe')"),'lost final deletion',2300);
+  console.log({lostSave,lostDelete});
+}
+
+// Keep clipboard and downloads inside the test profile. Check actual PNG pixels.
+async function checkSelection(a) {
+
+  const tap=async selector=>{
+    const xy=await a.ev(`(()=>{const e=document.querySelector('${selector}');if(!e)return;const r=e.getBoundingClientRect();const x=r.left+r.width/2,y=r.top+r.height/2;return [x,y,e.contains(document.elementFromPoint(x,y))]})()`);
+    assert.ok(xy?.[2],selector+' inaccessible '+JSON.stringify(xy));
+    await a.mouse('mousePressed',xy[0],xy[1]);await a.mouse('mouseReleased',xy[0],xy[1],0); await sleep(100);
+  };
+  const esc=async()=>{for(const type of ['keyDown','keyUp'])await a.send('Input.dispatchKeyEvent',{type,key:'Escape',code:'Escape'});await sleep(100);};
+  const menu='.selection-details';
+  await a.ev(`{
+    window.copies=[];window.downloads=[];
+    Object.defineProperty(navigator,'clipboard',{value:{write:async ([data])=>{
+      window.native=await (await data.getType('text/html')).text();
+      if(data.types.includes('text/plain')) {window.plain=await (await data.getType('text/plain')).text();return;}
+      const img=await createImageBitmap(await data.getType('image/png'));
+      const c=document.createElement('canvas'),cx=c.getContext('2d');
+      cx.drawImage(img,0,0);
+      copies.push([img.width,img.height,...cx.getImageData(1,1,1,1).data]);
+    }}});
+    HTMLAnchorElement.prototype.click=function(){downloads.push(this.download)};
+    d.setTool('select',{noToggle:true});
+  }`);
+  const view=()=>a.ev('JSON.stringify(d.S.view)');
+  const initial=await view();
+  for(const x of [1,999]){await a.mouse('mouseMoved',x,320,0);await sleep(450);assert.equal(await view(),initial);}
+  await a.mouse('mousePressed',350,340);await a.mouse('mouseMoved',999,360);await sleep(450);
+  assert.equal(await view(),initial);await a.mouse('mouseReleased',999,360,0);
+  await a.ev(`{
+    const c=document.createElement('canvas');c.width=300;c.height=200;
+    const cx=c.getContext('2d');cx.fillStyle='#ff7700';cx.fillRect(0,0,300,200);
+    cx.fillStyle='#34bbee';cx.fillRect(0,0,20,20);
+    const [x,y]=d.toWorld(350,265);
+    d.act(()=>d.addItem({id:'task',page:d.S.page,x,y,w:300,h:200,s:1,z:1,type:'image',src:c.toDataURL()}));
+  }`);
+  await sleep(320);
+  await a.mouse('mousePressed',500,355);await a.mouse('mouseReleased',500,355,0);await sleep(120);
+  await tap(menu);await tap(menu);assert.ok(!await a.ev("document.querySelector('.selection-more')!==null"));
+  await tap(menu);await esc();assert.equal(await a.ev('d.S.sel.size'),1);
+  const copy='.copy-selection', plus='[data-scale=up]',minus='[data-scale=down]';
+  const center=sel=>a.ev("(()=>{const r=document.querySelector('"+sel+"').getBoundingClientRect();return [r.left+r.width/2,r.top+r.height/2]})()");
+  const size=()=>a.ev("d.items.get('task').s");
+  await tap(plus);assert.equal(await size(),1.25);
+  await tap(minus);assert.equal(await size(),1);
+  const stack=await a.ev('d.undo.undoStack.length');
+  const [x,y]=await center(plus);
+  await a.mouse('mousePressed',x,y);
+  await until(()=>a.ev('d.S.ov?.k>1.4'),'continuous scaling',1500);
+  assert.equal(await size(),1);
+  await a.mouse('mouseReleased',x+70,y,0);
+  assert.ok(await size()>1.4);
+  assert.equal(await a.ev('d.undo.undoStack.length'),stack+1);
+  await a.ev('d.undo.undo();void 0'); await sleep(130);
+  assert.equal(await size(),1);
+  const [u,v]=await center(minus);
+  await a.pen('mousePressed',u,v);await sleep(550);
+  assert.ok(await a.ev('d.S.ov?.k<0.92'));
+  await a.ev("window.dispatchEvent(new Event('blur'))");
+  await a.pen('mouseReleased',u,v);
+  assert.equal(await size(),1);
+  assert.ok(await a.ev('!d.S.ov'));
+  await tap(menu);
+  assert.equal(await a.ev("document.querySelectorAll('.selection-more button').length"),2);
+  await esc();await tap(copy);
+  await until(()=>a.ev('window.native?.includes("task")'),'editable data');
+  await tap(menu);await tap('.selection-more button:last-child');
+  await until(()=>a.ev('downloads.length===1'),'PNG downloaded');
+  assert.ok(await a.ev("d.items.size===1&&d.S.sel.has('task')"));
+  await a.mouse('mousePressed',500,355);await a.mouse('mouseMoved',1,335);await sleep(420);
+  assert.equal(await view(),initial);await a.mouse('mouseReleased',1,335,0);
+  await a.ev("d.undo.undo();void 0");await sleep(150);
+  await a.send('Emulation.setDeviceMetricsOverride',{width:390,height:844,deviceScaleFactor:2,mobile:true});
+  await sleep(300);
+  await a.ev("d.act(()=>{const [x,y]=d.toWorld(50,530);const it=d.doc.getMap('items').get('task');it.set('x',x);it.set('y',y)});void 0");
+  await sleep(150);
+  await a.mouse('mousePressed',165,624);await a.mouse('mouseReleased',165,624,0);await sleep(150);
+  await tap(menu);
+  assert.ok(await a.ev("(()=>{const r=document.querySelector('.selection-more').getBoundingClientRect();return r.left>=0 && r.right<=390 && r.top>=0 && r.bottom<=844})()"));
+  await esc();
+  const touch=async(type,x,y)=>a.send('Input.dispatchTouchEvent',{type,touchPoints:type==='touchEnd'?[]:[{x,y}]});
+  const [mx,my]=await center(minus);
+  await touch('touchStart',mx,my);await sleep(620);await touch('touchEnd');
+  assert.ok(await size()<0.8);
+  await a.ev("d.undo.undo();void 0");assert.equal(await size(),1);
+  const paste=async (x,y,selector='.paste-here')=>{
+    for (const type of ['mousePressed','mouseReleased']) await a.send('Input.dispatchMouseEvent',{type,x,y,button:'right',buttons:type==='mousePressed'?2:0,clickCount:1});
+    await sleep(120); await tap(selector);
+  };
+  await a.ev(`navigator.clipboard.read=async()=>[new ClipboardItem({'text/plain':new Blob(['Пример'],{type:'text/plain'})})];void 0`);
+  await paste(145,290);
+  const last=()=>a.ev("(()=>{const it=d.items.get([...d.S.sel][0]);return [it.type,...d.toScreen(it.x,it.y).map(Math.round)]})()");
+  assert.deepEqual(await last(),['text',145,290]);
+  await tap(copy);
+  assert.equal(await a.ev('plain'),'Пример');
+  await a.ev(`navigator.clipboard.read=async()=>[new ClipboardItem({'image/png':await (await fetch(d.items.get('task').src)).blob()})];void 0`);
+  await paste(180,620);
+  await until(async()=> (await last())[0]==='image','image pasted');
+  assert.deepEqual(await last(),['image',180,620]);
+  await a.ev('window.reads=0;navigator.clipboard.read=async()=>{reads++;throw Error("denied")};void 0');
+  await paste(125,215);
+  assert.equal(await a.ev('reads'),1);
+  await a.mouse('mouseMoved',260,400,0);
+  await a.ev(`{const dt=new DataTransfer();dt.setData('text/plain','Ctrl+V');window.dispatchEvent(new ClipboardEvent('paste',{clipboardData:dt}));}`);
+  assert.deepEqual(await last(),['text',125,215]);
+  await esc();
+  // The side controls must not cover an action on a large worksheet.
+  await a.ev(`{
+    const m=d.doc.getMap('items').get('task');
+    const [x,y]=d.toWorld(-60,-80);
+    d.act(()=>{m.set('x',x);m.set('y',y);m.set('w',1200);m.set('h',1600);});
+  }`);
+  await sleep(150);
+  await a.mouse('mousePressed',80,475);await a.mouse('mouseReleased',80,475,0);await sleep(150);
+  assert.ok(await a.ev("d.S.sel.size===1 && d.S.sel.has('task')"));
+  await tap(copy);
+  await until(()=>a.ev('native.includes("1600")'),'large worksheet');
+  await a.send('Emulation.setDeviceMetricsOverride',{width:1200,height:840,deviceScaleFactor:1,mobile:false});
+  await a.ev(`{
+    const [x,y]=d.toWorld(400,370);
+    d.act(()=>{
+      d.addItem({id:'rectangle',page:d.S.page,x,y,w:160,h:90,s:1,z:80,size:3,type:'rect',color:'#3366ff'});
+      d.addItem({id:'ink',page:d.S.page,x:x+30,y:y+20,s:1,z:81,size:3,type:'stroke',kind:'pen',v:2,color:'#1133ff',pts:[0,0,50,400,0,50]});
+    });
+    d.S.sel=new Set(['ink','rectangle']);d.setTool('select',{noToggle:true});
+  }`);
+  await sleep(220);
+  await tap(copy);
+  await until(()=>a.ev('native.includes("rectangle") && copies.at(-1)?.[0]<800'),'vector selection');
+  assert.equal(await a.ev('copies.at(-1).at(-1)'),0,'transparent outside ink');
+  const html=await a.ev('native');
+  assert.ok(!html.includes('task')&&!html.includes('_path'));
+  await a.send('Page.navigate',{url:url.replace(room,'zzzz-yyyy-xxxx')});
+  await sleep(450);
+  await until(()=>a.ev("window.__doska && !window.d && !!document.querySelector('.page.on')"),'new room');
+  await a.ev("window.d=__doska;window.html="+JSON.stringify(html)+";Object.defineProperty(navigator,'clipboard',{value:{read:async()=>[new ClipboardItem({'text/html':new Blob([html],{type:'text/html'})})]}});void 0");
+  await paste(420,400);
+  const types=()=>a.ev("[...d.S.sel].map(id=>d.items.get(id).type)");
+  assert.deepEqual(await types(),['rect','stroke']);
+  assert.ok(await a.ev("!d.items.has('rectangle') && !d.items.has('ink')"));
+  const [px,py]=await center(plus);
+  await a.pen('mousePressed',px,py);await sleep(620);await a.pen('mouseReleased',px,py);
+  assert.ok(await a.ev("d.items.get([...d.S.sel][0]).w>200"));
+  await a.ev("d.undo.undo();void 0");
+  assert.equal(await a.ev("d.items.get([...d.S.sel][0]).w"),160);
+  await a.ev(`{const dt=new DataTransfer();dt.setData('text/html',html);window.dispatchEvent(new ClipboardEvent('paste',{clipboardData:dt}));}`);
+  assert.deepEqual(await types(),['rect','stroke']);
+  assert.equal(await a.ev('d.items.size'),4);
+  // Standard keyboard copy preserves the model too. Corrupt geometry must not
+  // leave a partial insertion or prevent the next paint.
+  await a.ev(`{
+    const dt=new DataTransfer();
+    window.dispatchEvent(new ClipboardEvent('copy',{clipboardData:dt,cancelable:true}));
+    window.dispatchEvent(new ClipboardEvent('paste',{clipboardData:dt}));
+    const bad=new DataTransfer();
+    bad.setData('text/plain','doska-items:'+JSON.stringify([{x:0,y:0,type:'poly',pts:[null]}]));
+    window.dispatchEvent(new ClipboardEvent('paste',{clipboardData:bad}));
+  }`);
+  assert.equal(await a.ev('d.items.size'),6);
+  assert.deepEqual(await types(),['rect','stroke']);
+  await a.send('Page.reload',{});
+  await sleep(600);
+  await until(()=>a.ev('window.__doska?.items.size===6'),'saved paste survives reload');
+  console.log('PASS gestures, scale hold and undo, transparent preview, editable cross-board paste, phone, fallback');
+  await a.send('Page.navigate',{url:new URL('../dist/doska.html?nopeer',import.meta.url).href});
+  await until(()=>a.ev('!!document.querySelector(".flight-actions")'),'offline home');
+  assert.ok(await a.ev("getComputedStyle(document.querySelector('.flight-art')).backgroundImage.startsWith('url(\"data:image/png')"));
+  await tap('.flight-actions button'); await sleep(350); await tap('.name-next');
+  await until(()=>a.ev('!!window.__doska && !!document.querySelector(".page.on")'),'offline create');
+  await a.ev(`{
+    window.d=__doska;window.reads=0;
+    const read=async()=>{reads++;return [new ClipboardItem({'text/plain':new Blob([window.clip],{type:'text/plain'})})]};
+    Object.defineProperty(navigator,'clipboard',{value:{read,readText:read}});
+    const [x,y]=d.toWorld(450,340);
+    d.act(()=>d.addItem({id:'local',page:d.S.page,x,y,w:80,h:60,s:1,z:1,size:3,type:'rect',color:'#3366ff'}));
+    d.setTool('select',{noToggle:true});d.S.sel=new Set(['local']);
+    const dt=new DataTransfer();
+    window.dispatchEvent(new ClipboardEvent('copy',{clipboardData:dt,cancelable:true}));
+    window.clip=dt.getData('text/plain');
+  }`);
+  await sleep(180);
+  await paste(300,480);await paste(735,530);
+  assert.equal(await a.ev('d.items.size'),3);
+  assert.deepEqual(await last(),['rect',735,530]);
+  await a.ev("window.clip='Новое'");
+  await paste(650,300);
+  assert.equal(await a.ev('reads'),3);
+  assert.deepEqual(await last(),['text',650,300]);
+  console.log('PASS offline file, fresh system clipboard on every paste');
+  await checkFill(a);
+}
+
+async function checkGuestHome(a) {
+  const rootURL = new URL('/',url).href;
+  const home = async path => {
+    await a.send('Page.navigate',{url:'about:blank'});
+    await until(()=>a.ev('location.href==="about:blank"'),'blank');
+    await a.send('Page.navigate',{url:rootURL+path});
+    await until(()=>a.ev('!!document.querySelector(".flight-actions")'),'guest home '+path);
+    await sleep(350);
+    assert.ok(await a.ev(`[...document.querySelectorAll('.flight-actions button')].every(b=>b.offsetWidth>0) &&
+      !document.querySelector('.am-back,dialog[open],input[type=password],.am-login')`),path);
+  };
+  await home('');
+  assert.ok(await a.ev(`(()=>{
+    const art=document.querySelector('svg.flight-tools[aria-hidden=true]');
+    return art && getComputedStyle(art).pointerEvents==='none' &&
+      !art.querySelector('button,[tabindex],[aria-pressed],a');
+  })()`),'home artwork has no interactive tools');
+  await a.ev('document.querySelector(".acc-login").click()');
+  assert.ok(await a.ev("!!document.querySelector('.am-login input[type=email]')"));
+  await a.ev('window.dispatchEvent(new PageTransitionEvent("pageshow",{persisted:true}))');
+  assert.ok(await a.ev("!document.querySelector('.am-login')"));
+  await home('?sub=1');
+  await a.ev("document.querySelector('.acc-login').click()");
+  assert.ok(await a.ev("!!document.querySelector('.am-login input[type=email]')"));
+  await a.send('Page.reload',{});
+  await until(()=>a.ev("!!document.querySelector('.flight-actions') && !document.querySelector('.am-login')"),'reload returns to home');
+  await home('#home');
+  await a.send('Page.navigate',{url:rootURL+'?sub=1&nopeer#r='+room});
+  await until(()=>a.ev('!!window.__doska && !!document.querySelector(".page.on")'),'invite takes priority');
+  await sleep(350);
+  assert.ok(await a.ev('!document.querySelector(".am-back") && location.hash==="#r='+room+'"'));
+  await home('');
+  assert.ok(await a.ev("JSON.parse(localStorage.getItem('doska:recent')).length>0"));
+  console.log('PASS guest start, optional login, history restore, invite, recent boards');
+}
+
+async function checkFillZoom(a) {
+  // A single self-intersecting pen stroke. The tails must stay outside the loop.
+  await a.ev(`{
+    window.focusInk=(z,x=0,y=0)=>{
+      Object.assign(d.S.view,{z,x:500-x*z,y:360-y*z});
+      d.setTool('bucket',{noToggle:true});
+    };
+    window.loopAt=(k,size=2,cut=false)=>{
+      d.act(()=>{
+        d.doc.getMap('items').clear();
+        const pts=[[-90,-13],[-63,15],[-40,31],[-12,41],[16,47],[42,50],[55,49],[67,25],
+          [73,-10],[67,-29],[43,-36],[5,-46],[-30,-47],[-38,-46],[-47,-24],[-58,2],[-61,24]];
+        d.addItem({id:'penLoop',page:d.S.page,x:0,y:0,s:k,z:1,size,type:'stroke',kind:'pen',thin:0,
+          ...(cut?{cuts:[{p:[-87,-10],r:3}]}:{}),v:2,color:'#1e1e1e',pts:pts.flatMap(([x,y])=>[10*x,10*y,50])});
+      });
+    };
+    window.seams=span=>{
+      const c=document.querySelector('#cv-main'), w=c.width, h=c.height;
+      const rgb=c.getContext('2d').getImageData(0,0,w,h).data;
+      let gaps=0, edges=0;
+      // From the outside, once the outline is opaque, no paper should
+      // show through before the solid interior. Sample the curved top edge.
+      for(let x=Math.round(w/2-span);x<w/2+span;x++) {
+        let line=false;
+        for(let y=0;y<h/2+span*.94;y++) {
+          const i=4*(y*w+x);
+          if(!line && rgb[i+3]>245 && rgb[i+1]<55) {line=true; edges++;}
+          if(line && (rgb[i+3]<242 || rgb[i+1]>75)) gaps++;
+        }
+      }
+      return {edges,gaps};
+    };
+  }`);
+  const click=async()=>{
+    await a.mouse('mousePressed',500,360);await a.mouse('mouseReleased',500,360,0);
+    await sleep(100);
+  };
+  let original;
+  for (const [k,start,end,cut=false] of [[1,1,12],[1,.02,12],[1,12,12],[.1,12,12],[12,1,1],[50,.02,.24],[600,12,.02],[1,1,12,true]]) {
+    await a.ev(`loopAt(${k},2,${cut});focusInk(${start})`);
+    await click();
+    const region=await a.ev("d.pageItems().find(i=>i.type==='region')?.rings");
+    assert.ok(region,'fill failed at '+JSON.stringify({k,start}));
+    const before=await a.ev(`focusInk(${end},0,-39*${k});d.STATS.full`);
+    await until(()=>a.ev('d.STATS.full>'+before),'zoom frame painted');
+    const {edges,gaps}=await a.ev('seams('+Math.round(230*k*end/12)+')');
+    if (k===1 && !cut) {
+      original ??= region;
+      assert.deepEqual(region,original,'zoom must not change the stored contour');
+    }
+
+    assert.ok(edges>30*k*end && gaps===0,'seams at '+JSON.stringify({k,start,end,edges,gaps}));
+  }
+  // Three vertical sections, one divided by crossing strokes, one by
+  // touching round caps. Inspect the unfilled neighbours and the outline.
+  await a.ev(`{
+    d.act(()=>{
+      d.doc.getMap('items').clear();
+      let z=0;
+      const line=(x,y,u,v)=>d.addItem({id:'side'+(++z),page:d.S.page,x,y,s:1,z,size:2,
+        type:'stroke',kind:'pen',v:2,thin:0,color:'#1e1e1e',pts:[0,0,50,10*(u-x),10*(v-y),50]});
+      line(-30,-18,30,-18);line(-30,18,30,18);line(-25,-20,-25,20);line(25,-20,25,20);
+      line(-10,-20,-10,20);line(10,-17,10,17);
+    });
+    focusInk(12);
+    window.sample=(x,y)=>Array.from(document.querySelector('#cv-main').getContext('2d').getImageData(x,y,1,1).data).slice(0,3);
+  }`);
+  await click();
+  await a.send('Input.dispatchKeyEvent',{type:'keyDown',key:'3',code:'Digit3'});
+  await a.send('Input.dispatchKeyEvent',{type:'keyUp',key:'3',code:'Digit3'});
+  await sleep(100);
+  assert.deepEqual(await a.ev('sample(500,360)'),[224,49,49]);
+  for (const x of [300,700]) assert.notDeepEqual(await a.ev('sample('+x+',360)'),[224,49,49]);
+  for (const x of [380,620]) assert.deepEqual(await a.ev('sample('+x+',360)'),[30,30,30]);
+  // Old saved patches have integer contours at the last empty pixel.
+  await a.ev(`{
+    d.act(()=>{
+      d.doc.getMap('items').clear();
+      d.addItem({id:'oldBox',page:d.S.page,type:'rect',x:-20,y:-18,w:40,h:36,s:1,z:2,size:2,color:'#1e1e1e'});
+      d.addItem({id:'old',page:d.S.page,type:'region',x:-18.5,y:-16.5,s:.5,z:1,
+        w:74,h:66,rings:[[0,0,74,0,74,66,0,66]],color:'#1e1e1e'});
+    });
+  }`);await sleep(100);
+  assert.equal(await a.ev('seams(200).gaps'),0);
+  console.log('PASS fill edges: 2–1200%, tiny and oversized loops, cuts, touching strokes, legacy fills');
+}
+
+async function checkFill(a) {
+  await a.send('Emulation.setDeviceMetricsOverride',{width:1380,height:840,deviceScaleFactor:1,mobile:false});
+  await a.ev(`{
+    d.act(()=>{
+      const put=(id,type,x,y,extra={})=>{
+        const [u,v]=d.toWorld(x,y);
+        d.addItem({id,type,x:u,y:v,page:d.S.page,w:130,h:110,s:1,z:30,size:4,color:'#121212',...extra});
+      };
+      put('box','rect',220,140);
+      put('tri','poly',410,140,{closed:true,pts:[[0,100],[120,100],[60,0]]});
+      put('solid','fig',620,130,{kind:'cube',w:150,h:150});
+      put('frame','rect',850,150);
+      put('cross','line',915,140,{x1:0,y1:0,x2:0,y2:130});
+      put('loop','stroke',900,400,{kind:'pen',v:2,size:8,pts:Array.from({length:66},(_,i)=>
+        [Math.round(500+500*Math.cos(i*Math.PI/32)),Math.round(500+500*Math.sin(i*Math.PI/32)),50]).flat()});
+      put('open','stroke',1100,400,{kind:'pen',v:2,size:8,pts:[0,0,50,1000,0,50,1000,1000,50,0,1000,50]});
+      put('pic','image',1120,150,{src:document.createElement('canvas').toDataURL()});
+      put('lock','ellipse',1100,570,{locked:true});
+      put('wide','ellipse',870,580,{w:160,h:130});
+      put('inner','ellipse',925,620,{w:50,h:50});
+    });
+    window.pixel=(x,y)=>Array.from(document.querySelector('#cv-main').getContext('2d').getImageData(x,y,1,1).data).slice(0,3);
+  }`);
+  await sleep(220);
+  const click=async(x,y)=>{await a.mouse('mousePressed',x,y);await a.mouse('mouseReleased',x,y,0);await sleep(100);};
+  const center=async sel=>{
+    const xy=await a.ev(`(()=>{const e=[...document.querySelectorAll('${sel}')].find(n=>n.offsetWidth);if(!e)return;const r=e.getBoundingClientRect();return [r.left+r.width/2,r.top+r.height/2]})()`);
+    assert.ok(xy,sel);return xy;
+  };
+  const btn=async sel=>click(...await center(sel));
+  const bucket='.toolbar [aria-label="Заливка"]';
+  const checkShading=async expected=>{
+    assert.deepEqual(await a.ev(`(()=>{const b=document.querySelector('.bucket-shadow');
+      return b && [b.getAttribute('aria-checked'),getComputedStyle(b.querySelector('.bucket-check svg')).visibility]})()`),
+      [String(expected),expected?'visible':'hidden'],'shading menu and checkmark');
+  };
+  const leaveMenu=async()=>{
+    await a.mouse('mouseMoved',1040,360,0);
+    await until(()=>a.ev("!document.querySelector('.bucket-shadow')"),'close on mouse leave');
+  };
+  // Open by hover from another tool. Clicking the tick must not dismiss the menu.
+  await a.mouse('mouseMoved',...await center(bucket),0);
+  await until(()=>a.ev("!!document.querySelector('.bucket-shadow')"),'open on hover');
+  await checkShading(false);
+  await a.mouse('mouseMoved',...await center('.bucket-check'),0);
+  await btn('.bucket-check');await checkShading(true);
+  await a.mouse('mouseMoved',...await center('.bucket-shadow .mi-l'),0);
+  await sleep(420);await checkShading(true);
+  await btn('.bucket-shadow .mi-l');await checkShading(false);
+  await leaveMenu();
+  const color=async n=>{
+    if(!await a.ev("!!document.querySelector('.toolbar .colors .cbtn')?.offsetWidth")) await btn('.cur-color');
+    await btn('.cbtn[style*="'+n+'"]');
+  };
+  const regions=()=>a.ev("d.pageItems().filter(i=>i.type==='region').length");
+  await btn(bucket);assert.equal(await a.ev('d.S.tool'),'bucket');
+  await color('#e03131');await click(280,200);
+  assert.deepEqual(await a.ev("pixel(280,200)"),[224,49,49]);
+  await color('#1971c2');
+  assert.equal(await a.ev("d.items.get('box').fillColor"),'#1971c2');
+  assert.equal(await a.ev("d.items.get('box').color"),'#121212');
+  await click(470,211);assert.deepEqual(await a.ev('pixel(470,211)'),[25,113,194]);
+  await click(705,201);assert.equal(await a.ev("d.items.get('solid').faceShading"),false);
+  await btn(bucket);await btn('[data-grp="size:bucket"] [role=checkbox]');
+  await checkShading(true);
+  assert.ok(await a.ev("d.items.get('solid').faceShading && d.items.get('solid')._sv.shadows.length>=2"));
+  await btn('.bucket-check');await checkShading(false);
+  assert.equal(await a.ev("d.items.get('solid').faceShading"),false);
+  await btn('.bucket-check');await checkShading(true);
+  assert.equal(await a.ev("d.items.get('solid').faceShading"),true);
+  await leaveMenu();
+  await click(880,211);
+  assert.equal(await regions(),1);
+  assert.deepEqual(await a.ev('pixel(880,211)'),[25,113,194]);
+  assert.notDeepEqual(await a.ev('pixel(945,211)'),[25,113,194]);
+  await color('#2f9e44');await click(880,211);
+  assert.equal(await regions(),1,'reuse the same compartment');
+  await click(950,450);assert.equal(await regions(),2);
+  await color('#2f9e44');assert.deepEqual(await a.ev('pixel(950,450)'),[47,158,68]);
+  await click(1150,450);await click(1160,210);await click(1150,620);
+  await color('#e03131');assert.deepEqual(await a.ev('pixel(950,450)'),[47,158,68]);
+  assert.ok(await a.ev("!d.items.get('pic').fill && !d.items.get('lock').fill"));
+  assert.equal(await regions(),2);
+  await click(900,645);assert.equal(await regions(),3);
+  assert.deepEqual(await a.ev('pixel(900,645)'),[224,49,49]);
+  assert.notDeepEqual(await a.ev('pixel(950,645)'),[224,49,49]);
+  await a.ev('d.undo.undo();void 0');assert.equal(await regions(),2);
+  await a.ev('d.undo.redo();void 0');assert.equal(await regions(),3);
+  await btn(bucket);await btn('.bucket-modes button:last-child');
+  assert.ok(await a.ev("document.querySelector('.bucket-modes button:last-child').ariaPressed==='true'"));
+  await leaveMenu();
+  await click(950,450);assert.equal(await regions(),2);
+  assert.ok(await a.ev("d.items.has('loop')"));
+  await a.ev('d.undo.undo();void 0');assert.equal(await regions(),3);
+  await a.ev('d.undo.redo();void 0');assert.equal(await regions(),2);
+  await click(880,211);assert.equal(await regions(),1);
+  assert.ok(await a.ev("d.items.has('cross') && d.items.has('frame')"));
+  await click(280,200);await click(705,201);
+  assert.ok(await a.ev("!d.items.get('box').fill && d.items.get('box').color==='#121212' && !d.items.get('solid').fill && !d.items.get('solid').faceShading"));
+  await click(1150,210);await click(1150,620);await click(280,200);
+  assert.ok(await a.ev("d.items.has('pic') && d.items.has('lock') && !d.items.get('box').fill"));
+  await color('#1971c2');await click(280,200);
+  assert.equal(await a.ev("d.items.get('box').fillColor"),'#1971c2');
+  console.log('PASS fill: palette, polygon, solid shadows, split area, pen, gaps, image, lock, hole, undo/redo');
 }
 

@@ -62,8 +62,8 @@ function smooth(pts) {
   return out;
 }
 // через точки — плавной кривой (середины отрезков соединяются дугами), точки остаются на месте: без граней при большом увеличении
-export function curvePath(q) {
-  const p = new Path2D(); if (!q.length) return p;
+export function curvePath(q, p = new Path2D()) {
+  if (!q.length) return p;
   p.moveTo(q[0][0], q[0][1]);
   if (q.length === 1) { p.lineTo(q[0][0] + 0.01, q[0][1]); return p; }
   if (q.length === 2) { p.lineTo(q[1][0], q[1][1]); return p; }
@@ -72,8 +72,8 @@ export function curvePath(q) {
   p.lineTo(q[q.length - 1][0], q[q.length - 1][1]);
   return p;
 }
-export function centerPath(pts, raw = false) {
-  const p = new Path2D(); const q = raw ? pts : smooth(pts);
+export function centerPath(pts, raw = false, p = new Path2D()) {
+  const q = raw ? pts : smooth(pts);
   if (raw) { if (!q.length) return p; p.moveTo(q[0][0], q[0][1]); if (q.length === 1) p.lineTo(q[0][0] + 0.01, q[0][1]); for (let i = 1; i < q.length; i++) p.lineTo(q[i][0], q[i][1]); return p; }
   if (!q.length) return p;
   p.moveTo(q[0][0], q[0][1]);
@@ -284,6 +284,19 @@ function distSeg(px, py, ax, ay, bx, by) {
   const qx = ax + t * dx - px, qy = ay + t * dy - py; return Math.sqrt(qx * qx + qy * qy);
 }
 export { distSeg };
+function regionPath(it) {
+  if (!it._region) {
+    const path = new Path2D();
+    for (const ring of it.rings) {
+      path.moveTo(ring[0],ring[1]);
+      for (let j=2; j<ring.length; j+=2) path.lineTo(ring[j],ring[j+1]);
+      path.closePath();
+    }
+    it._region = path;
+  }
+  return it._region;
+}
+
 export function hitItem(it, wx, wy, tol) {
   const s = it.s || 1; const px = (wx - (it.x || 0)) / s, py = (wy - (it.y || 0)) / s; const t = tol / s;
   const [a, b, c, d] = localBox(it);
@@ -291,6 +304,7 @@ export function hitItem(it, wx, wy, tol) {
   if (rotOf(it)) { const { rot, _lb, ...plain } = it; const [qx, qy] = rotPt(it, px, py, -1); return hitItem(plain, (it.x || 0) + qx * s, (it.y || 0) + qy * s, tol); }
   if (it.cuts && inCuts(it.cuts, px, py, t)) return false; // здесь всё стёрто точным ластиком
   switch (it.type) {
+    case 'region': return !!HIT && HIT.isPointInPath(regionPath(it),px,py,'evenodd');
     case 'stroke': {
       const p = decodePts(it); const r = t + it.size / 2;
       if (p.length === 1) return Math.hypot(px - p[0][0], py - p[0][1]) <= r;
@@ -306,6 +320,11 @@ export function hitItem(it, wx, wy, tol) {
     }
     case 'poly': {
       const p = it.pts; const r = t + it.size / 2 + 2; const n = p.length;
+      if (it.closed && it.fill && HIT && n) {
+        HIT.beginPath();
+        for (const [x,y] of p) HIT.lineTo(x,y);
+        if (HIT.isPointInPath(px,py)) return true;
+      }
       for (let i = 1; i < n + (it.closed ? 1 : 0); i++) { const a = p[i - 1], c = p[i % n]; if (distSeg(px, py, a[0], a[1], c[0], c[1]) <= r) return true; }
       return false;
     }
@@ -919,16 +938,27 @@ export function drawItem(ctx, it, ov, scale, pieces, opt) {
       ctx.beginPath();
       if (it.type === 'rect') ctx.rect(0, 0, it.w, it.h);
       else ctx.ellipse(it.w / 2, it.h / 2, Math.abs(it.w / 2), Math.abs(it.h / 2), 0, 0, Math.PI * 2);
-      if (it.fill) { const ga = ctx.globalAlpha; ctx.globalAlpha = ga * (it.fo ?? FILL_ALPHA); ctx.fill(); ctx.globalAlpha = ga; }
+      if (it.fill) { ctx.save(); ctx.fillStyle = it.fillColor || it.color; ctx.globalAlpha *= it.fo ?? FILL_ALPHA; ctx.fill(); ctx.restore(); }
       ctx.stroke(); ctx.setLineDash([]);
       if (it.center) { ctx.beginPath(); ctx.arc(it.w / 2, it.h / 2, Math.max(2, it.size), 0, Math.PI * 2); ctx.fill(); }
+      break;
+    }
+    case 'region': {
+      const path=regionPath(it);
+      ctx.fill(path,'evenodd');
+      // Older flood contours follow the last empty pixel. Cover the
+      // antialiased boundary under the ink in local, zoom-independent units.
+      if (!it.vector) {
+        ctx.lineWidth=2*(it.overlap ?? 1.4);
+        ctx.stroke(path);
+      }
       break;
     }
     case 'fig': drawFig(ctx, it); break;
     case 'poly': {
       ctx.lineWidth = it.size; if (it.dash) { ctx.setLineDash(it.dfig ? [Math.max(4, it.size * 3), Math.max(3, it.size * 2.5)] : [it.size * 3, it.size * 2.5]); ctx.lineDashOffset = it.doff || 0; }
       ctx.beginPath(); it.pts.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y))); if (it.closed) ctx.closePath();
-      if (it.fill && it.closed) { const ga = ctx.globalAlpha; ctx.globalAlpha = ga * (it.fo ?? FILL_ALPHA); ctx.fill(); ctx.globalAlpha = ga; }
+      if (it.fill && it.closed) { ctx.save(); ctx.fillStyle = it.fillColor || it.color; ctx.globalAlpha *= it.fo ?? FILL_ALPHA; ctx.fill(); ctx.restore(); }
       ctx.stroke(); ctx.setLineDash([]);
       if (it.fk === 'rtriangle' && it.closed && it.pts.length === 3) rightMark(ctx, it);
       break;
@@ -1047,7 +1077,7 @@ export function drawBackground(ctx, bg, view, w, h) {
 // Стирается ровно то, что попало под круг ластика: объект рисуется на отдельный слой, из слоя вырезается
 // полоса под путём ластика (круглая кисть шириной 2r), и слой кладётся на доску. Толстая линия, задетая краем,
 // теряет только край, а не всю толщину.
-export const CUTTABLE = new Set(['stroke', 'line', 'arrow', 'rect', 'ellipse', 'poly', 'fig', 'text', 'tex']);
+export const CUTTABLE = new Set(['stroke', 'line', 'arrow', 'rect', 'ellipse', 'poly', 'fig', 'text', 'tex', 'region']);
 function cutPathOf(c) {
   const a = c.p, p = new Path2D(); if (a.length < 2) return p;
   p.moveTo(a[0], a[1]);

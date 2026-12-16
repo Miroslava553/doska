@@ -79,13 +79,14 @@ export function project(it, view = viewOf(it), V = verts(it)) {
 // Что рисовать: ломаные (в координатах рамки w×h) со знаком «пунктир»
 export function solidView(it) {
   const view = viewOf(it); const V = verts(it);
-  const key = `${it.kind}|${view.yaw}|${view.pitch}|${view.roll}|${it.w}|${it.h}|${it.m ? JSON.stringify(it.m) : ''}`;
+  const key = `${!!it.faceShading}|${it.kind}|${view.yaw}|${view.pitch}|${view.roll}|${it.w}|${it.h}|${it.m ? JSON.stringify(it.m) : ''}`;
   if (it._sv && it._sv.key === key) return it._sv;
   const mdl = build(it.kind); const pr = project(it, view, V);
   const fx = it.w / pr.pw, fy = it.h / pr.ph;
   const P = pr.Q.map((q) => [(q[0] - pr.x0) * fx, (-q[1] - pr.y0) * fy]);
   // нормали граней (метод Ньюэлла), наружу от центра тела; видна, если смотрит на нас (z > 0)
   let c = [0, 0, 0]; for (let i = 0; i < mdl.nMesh; i++) for (let k = 0; k < 3; k++) c[k] += pr.Q[i][k] / mdl.nMesh;
+  const shadows = [];
   const front = mdl.f.map((face) => {
     let n = [0, 0, 0], fc = [0, 0, 0];
     for (let i = 0; i < face.length; i++) {
@@ -94,6 +95,10 @@ export function solidView(it) {
       for (let k = 0; k < 3; k++) fc[k] += a[k] / face.length;
     }
     if (n[0] * (fc[0] - c[0]) + n[1] * (fc[1] - c[1]) + n[2] * (fc[2] - c[2]) < 0) n = n.map((x) => -x);
+    if (n[2] > 1e-9 && it.faceShading && it.kind !== 'sphere') {
+      const light = (-0.4*n[0]+0.72*n[1]+0.56*n[2])/Math.hypot(...n);
+      shadows.push({ face, alpha: 0.26 * (1-light) });
+    }
     return n[2] > 1e-9;
   });
   const edges = new Map();
@@ -109,7 +114,7 @@ export function solidView(it) {
   for (const d of mdl.decor) dashed.push(d);
   const lines = [...chain(solid).map((ix) => ({ pts: ix.map((i) => P[i]), d: false })), ...chain(dashed).map((ix) => ({ pts: ix.map((i) => P[i]), d: true }))];
   if (mdl.hull) { const h = convexHull(P.slice(0, mdl.nMesh)); lines.push({ pts: [...h, h[0]], d: false }); }
-  it._sv = { key, lines, P, handles: mdl.handles, hard: hardE };
+  it._sv = { key, lines, P, handles: mdl.handles, hard: hardE, shadows };
   return it._sv;
 }
 // рёбра одного вида — в длинные ломаные, чтобы пунктир шёл ровно и по окружности

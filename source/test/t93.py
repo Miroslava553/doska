@@ -56,7 +56,9 @@ with sync_playwright() as p:
     c.set_offline(False); pg.keyboard.press('Escape')
     # чужой пытается открыть страницу подписки по ссылке из письма
     c3, p3 = ctx(); p3.goto(S + '?sub=1'); p3.wait_for_timeout(1500)
-    r('ссылка из письма без входа: просит войти', p3.locator('input[name=email]').count() == 1)
+    r('ссылка из письма открывает гостевую главную', p3.locator('.flight-actions').is_visible() and p3.locator('input[name=email]').count() == 0)
+    p3.click('.acc-login')
+    r('вход для подписки только по желанию', p3.locator('input[name=email]').count() == 1)
     # телефон: вход и оформление
     c2, pm = ctx(True); pm.goto(S); pm.wait_for_timeout(1000); login(pm, 'phone@mail.ru', tap=True)
     pm.tap('.pro-pill'); pm.wait_for_timeout(400); pm.tap('.am-btn.pro.big'); pm.wait_for_timeout(500)
