@@ -697,7 +697,24 @@ async function checkSelection(a) {
   await a.mouse('mousePressed',500,355);await a.mouse('mouseReleased',500,355,0);await sleep(120);
   await tap(menu);await tap(menu);assert.ok(!await a.ev("document.querySelector('.selection-more')!==null"));
   await tap(menu);await esc();assert.equal(await a.ev('d.S.sel.size'),1);
-  const copy='.copy-selection', plus='[data-scale=up]',minus='[data-scale=down]';
+  const copy=async()=>{
+    const count=await a.ev('d.items.size');
+    await tap(menu);
+    const entry='.selection-more button:first-child';
+    assert.equal(await a.ev("document.querySelector('"+entry+"').textContent.trim()"),'Копировать');
+    await tap(entry);
+    assert.equal(await a.ev('d.items.size'),count,'clipboard copy must not duplicate');
+  };
+  const plus='[data-scale=up]',minus='[data-scale=down]';
+  await tap('.selbar .duplicate-selection');
+  assert.ok(await a.ev(`(()=>{
+    const original=d.items.get('task'), clone=d.items.get([...d.S.sel][0]);
+    return d.items.size===2 && clone.id!=='task' && clone.src===original.src &&
+      clone.x===original.x+24 && clone.y===original.y+24 && !window.native && !copies.length;
+  })()`),'two squares create an offset duplicate without clipboard access');
+  await a.ev('d.undo.undo();void 0');await sleep(150);
+  assert.equal(await a.ev('d.items.size'),1);
+  await a.mouse('mousePressed',500,355);await a.mouse('mouseReleased',500,355,0);await sleep(150);
   const center=sel=>a.ev("(()=>{const r=document.querySelector('"+sel+"').getBoundingClientRect();return [r.left+r.width/2,r.top+r.height/2]})()");
   const size=()=>a.ev("d.items.get('task').s");
   await tap(plus);assert.equal(await size(),1.25);
@@ -721,7 +738,7 @@ async function checkSelection(a) {
   assert.ok(await a.ev('!d.S.ov'));
   await tap(menu);
   assert.equal(await a.ev("document.querySelectorAll('.selection-more button').length"),2);
-  await esc();await tap(copy);
+  await esc();await copy();
   await until(()=>a.ev('window.native?.includes("task")'),'editable data');
   await tap(menu);await tap('.selection-more button:last-child');
   await until(()=>a.ev('downloads.length===1'),'PNG downloaded');
@@ -750,7 +767,7 @@ async function checkSelection(a) {
   await paste(145,290);
   const last=()=>a.ev("(()=>{const it=d.items.get([...d.S.sel][0]);return [it.type,...d.toScreen(it.x,it.y).map(Math.round)]})()");
   assert.deepEqual(await last(),['text',145,290]);
-  await tap(copy);
+  await copy();
   assert.equal(await a.ev('plain'),'Пример');
   await a.ev(`navigator.clipboard.read=async()=>[new ClipboardItem({'image/png':await (await fetch(d.items.get('task').src)).blob()})];void 0`);
   await paste(180,620);
@@ -772,7 +789,7 @@ async function checkSelection(a) {
   await sleep(150);
   await a.mouse('mousePressed',80,475);await a.mouse('mouseReleased',80,475,0);await sleep(150);
   assert.ok(await a.ev("d.S.sel.size===1 && d.S.sel.has('task')"));
-  await tap(copy);
+  await copy();
   await until(()=>a.ev('native.includes("1600")'),'large worksheet');
   await a.send('Emulation.setDeviceMetricsOverride',{width:1200,height:840,deviceScaleFactor:1,mobile:false});
   await a.ev(`{
@@ -784,7 +801,7 @@ async function checkSelection(a) {
     d.S.sel=new Set(['ink','rectangle']);d.setTool('select',{noToggle:true});
   }`);
   await sleep(220);
-  await tap(copy);
+  await copy();
   await until(()=>a.ev('native.includes("rectangle") && copies.at(-1)?.[0]<800'),'vector selection');
   assert.equal(await a.ev('copies.at(-1).at(-1)'),0,'transparent outside ink');
   const html=await a.ev('native');

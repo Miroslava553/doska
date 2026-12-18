@@ -4193,7 +4193,7 @@ function startBoard(room) {
       }
     }
     add('trash', 'Удалить', 'Delete', deleteSelection, 'danger');
-    add('copy', 'Копировать', 'Ctrl+C', copyToClipboard, 'copy-selection');
+    add('copy', 'Дублировать', 'Ctrl+D', duplicate, 'duplicate-selection');
     // размер всего выделенного целиком: рисунки, надписи, формулы и фигуры уменьшаются вместе, пропорции сохраняются
     if (its.some((i) => !i.locked)) {
       add('minus', 'Уменьшить', 'Уменьшить выделенное целиком, пропорции сохраняются', () => scaleSel(SCALE_STEP_DOWN));
@@ -4342,7 +4342,7 @@ function startBoard(room) {
       f();
     } }, el('span', { class: 'mi-l' }, icon(ic), label));
     const p = popover(anchor, [
-      action('copy', 'Дублировать', duplicate),
+      action('clipboard', 'Копировать', copyToClipboard),
       action('savePng', 'Сохранить PNG', saveSelection),
     ], 'right');
     p.classList.add('selection-more');
@@ -4479,7 +4479,8 @@ function startBoard(room) {
       if (S.tool !== 'select') setTool('select', { noToggle: true });
       invalidate();
       const its = [...S.sel].map((id) => items.get(id)).filter(Boolean);
-      const actions = [paste, insertFile, ...selectionActions(its).map((a) => row(a.ic, a.label, a.f, a.cls))];
+      const copy = row('clipboard', 'Копировать', copyToClipboard, 'copy-selection', isMac ? '⌘C' : 'Ctrl+C');
+      const actions = [copy, paste, insertFile, ...selectionActions(its).map((a) => row(a.ic, a.label, a.f, a.cls))];
       actions.splice(Math.floor(actions.length / 2), 0, quickTools);
       popoverAt(sx, sy, [el('div', { class: 'mh' }, its.length === 1 ? itemName(its[0]) : `Выделено: ${its.length}`), ...actions], quickTools);
     } else {
