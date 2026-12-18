@@ -76,20 +76,62 @@ try {
   const directMs=await until(()=>b.pixel(260,245),'direct ink before lift');
   await a.mouse('mouseReleased',300,245,0);
   await Promise.all([a,b].map(p=>p.ev("d.hub.startRelay('"+room+"')")));
-  await until(async()=>await via(a,'relay')&&await via(b,'relay'),'encrypted backup');
-  // Delay the packets from the first route. All browser writes still travel over
-  // both actual transports. This reproduces a live relay alongside a stalled direct path.
-  for(const p of [a,b]) await p.ev("(()=>{let l=[...d.hub.links].find(l=>l.kind==='manual'),receive=l.pipe.onmessage;l.pipe.onmessage=data=>setTimeout(()=>{if(l.alive)receive(data)},850)})()");
+  const primary=async kind=>(await Promise.all([a,b].map(p=>p.ev("d.hub.status().peers[0]?.primary")))).every(k=>k===kind);
+  await until(()=>primary('relay'),'relay wins over earlier direct connection');
+  // Count actual board data, not just status flags. Keep the standby connected.
+  for(const p of [a,b]) await p.ev(`{
+    window.sentInk={relay:0,manual:0};
+    window.sentDoc={relay:0,manual:0};
+    for (const l of d.hub.links) if(l.kind!=='tab'){
+      const send=l.pipe.send;
+      l.pipe.send=data=>{
+        if(typeof data==='string' && ['live','inkSync'].includes(JSON.parse(data).t))sentInk[l.kind]++;
+        if(data[0]===2)sentDoc[l.kind]++;
+        send(data);
+      };
+      if(l.kind==='manual'){
+        const receive=l.pipe.onmessage;
+        l.pipe.onmessage=data=>setTimeout(()=>{if(l.alive)receive(data)},850);
+        window.restoreDirect=()=>{l.pipe.onmessage=receive};
+      }
+    }
+  }`);
   await Promise.all([a.mouse('mousePressed',220,310),b.mouse('mousePressed',220,450)]);
   await Promise.all([a.mouse('mouseMoved',350,310),b.mouse('mouseMoved',350,450)]);
-  const backupMs=await until(async()=>await b.pixel(275,310)&&await a.pixel(275,450),'simultaneous ink on backup',750);
+  const relayMs=await until(async()=>await b.pixel(275,310)&&await a.pixel(275,450),'simultaneous ink on relay',750);
   await Promise.all([a.mouse('mouseMoved',420,310),b.mouse('mouseMoved',420,450)]);
   await until(async()=>await b.pixel(389,310)&&await a.pixel(389,450),'growing preview');
   await sleep(900);
+  for(const p of [a,b]){
+    assert.ok(await p.ev('sentInk.relay>0 && sentInk.manual===0 && sentDoc.manual===0'),'no duplicate application data');
+    await p.ev('restoreDirect()');
+  }
+  // Server pongs still work. Only one encrypted direction is silently lost.
+  await a.ev(`{
+    const ws=d.hub.relay.ws, send=ws.send.bind(ws);
+    ws.send=data=>{if(typeof data==='string')send(data)};
+    window.restoreRelay=()=>{ws.send=send;return d.hub.relay.ws===ws};
+    d.doc.getMap('routes').set('during-loss',1);
+  }`);
+  await a.mouse('mouseMoved',470,310);
+  const failoverMs=await until(()=>primary('manual'),'both boards promote direct channel',3200);
+  await until(async()=>await b.pixel(451,310) && await b.ev("d.doc.getMap('routes').get('during-loss')===1"),'recover held pen and missing edit',1800);
+  await b.mouse('mouseMoved',475,450);
+  await until(()=>a.pixel(451,450),'reverse ink via direct connection',750);
+  for(const p of [a,b]) assert.ok(await p.ev('sentInk.manual>0'));
+  assert.ok(await a.ev('restoreRelay()'));
+  const returnMs=await until(()=>primary('relay'),'switch back to stable relay',3500);
+  for(const p of [a,b]) await p.ev('sentInk.manual=sentDoc.manual=sentDoc.relay=0');
+  console.log({failoverMs,returnMs});
   await Promise.all([a.mouse('mouseReleased',420,310,0),b.mouse('mouseReleased',420,450,0)]);
   const strokes=p=>p.ev("Array.from(d.items.values()).filter(i=>i.type==='stroke').map(i=>i.id).sort()");
   await until(async()=>(await strokes(a)).length===3 && (await strokes(b)).length===3,'three committed strokes');
   assert.deepEqual(await strokes(a),await strokes(b));
+  for(const p of [a,b]) assert.ok(await p.ev('sentDoc.relay>0 && sentDoc.manual===0 && sentInk.manual===0'),'commits return to relay');
+  // An explicit WebSocket close should switch immediately and not need a timeout.
+  await a.ev("d.hub.relay.ws.close()");
+  await until(()=>primary('manual'),'socket close switches to direct',1200);
+  await until(()=>primary('relay'),'reconnected relay wins again',5000);
   await a.ev("mc.pc.close()");
   await until(async()=>!await via(a,'manual') && !await via(b,'manual'),'direct route closed');
   await a.mouse('mouseMoved',290,540,0);
@@ -547,7 +589,7 @@ try {
   await checkGuestHome(await browser());
   await checkFillZoom(await browser());
   assert.deepEqual(errors,[]);
-  console.log({directMs,backupMs,recoveryMs,committed:34,bulkBytes:3000000,chromeErrors:errors.length});
+  console.log({directMs,relayMs,recoveryMs,committed:34,bulkBytes:3000000,chromeErrors:errors.length});
 } finally {
   for(const ws of sockets)ws.close();
   for(const p of children)p.kill();

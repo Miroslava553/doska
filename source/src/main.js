@@ -1113,8 +1113,11 @@ function startBoard(room) {
   hub.on('ephemeral', (o, link) => {
     switch (o.t) {
       case 'hello':
-        peersById.set(o.id, o);
-        if (o.indexedInk) gesture?.syncInk?.(link);
+        peersById.set(o.id, { ...peersById.get(o.id), ...o });
+        if (o.indexedInk && hub.isPrimary(link)) gesture?.syncInk?.(link);
+        break;
+      case 'routeChanged':
+        if (link.remote?.indexedInk) gesture?.syncInk?.(link);
         break;
       case 'bye':
         if (changesCanvas(remotePv.get(o.id))) invalidate();

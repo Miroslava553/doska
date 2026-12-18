@@ -8,6 +8,8 @@ const CHUNK = 15000;
 // Browser bufferedAmount excludes the OS, router and the recipient's link.
 // Bound the bytes ahead of the live pen all the way to the other browser.
 const WINDOW = 4;
+const PATH_TIMEOUT = 1000;
+const INK_PATH_TIMEOUT = 600;
 
 export const ICE_SERVERS = [
   { urls: 'stun:stun.l.google.com:19302' },
@@ -48,7 +50,23 @@ class Link {
   }
   start() {
     this.sendJSON(this.hub.helloMsg());
-    this.sendBin(T_SV, Y.encodeStateVector(this.hub.doc));
+    // Network links identify the participant first. Only the chosen link
+    // requests a document. BroadcastChannel has no one-to-one handshake.
+    if (this.kind === 'tab') this.requestState();
+  }
+  // The server can answer WebSocket pings even if encrypted board packets
+  // stop reaching the other participant. Check that full round trip too.
+  checkPath(now, writing, reset) {
+    if (reset) this.pendingProbe = null;
+    const timeout = writing ? INK_PATH_TIMEOUT : PATH_TIMEOUT;
+    if (this.pendingProbe) {
+      if (now - this.pendingProbe.at < timeout) return;
+      this.goodProbes = 0;
+      if (!this.pathSlow) { this.pathSlow = true; this.hub.emitStatus(); }
+    }
+    const id = this.probeSeq = (this.probeSeq || 0) + 1;
+    this.pendingProbe = { id, at: now, timeout };
+    this.sendJSON({ t:'pathCheck', id });
   }
   sendBin(type, payload) {
     if (!this.alive) return;
@@ -118,6 +136,27 @@ class Link {
       let o; try { o = JSON.parse(d); } catch { return; }
       if (!o || typeof o !== 'object') return;
       if (o.t === 'chunkAck') { this.ack(o.key); return; }
+      if (o.t === 'pathCheck') {
+        if (this.kind === 'relay' && Number.isSafeInteger(o.id)) this.sendJSON({ t:'pathAck', id:o.id });
+        return;
+      }
+      if (o.t === 'pathAck') {
+        if (!this.pendingProbe || o.id !== this.pendingProbe.id) return;
+        if (Date.now() - this.pendingProbe.at >= this.pendingProbe.timeout) return;
+        this.pendingProbe = null;
+        // Do not switch back on one lucky response from an unstable route.
+        if (this.pathSlow && ++this.goodProbes >= 2) {
+          this.pathSlow = false;
+          this.hub.emitStatus();
+        }
+        return;
+      }
+      if (o.t === 'resume') {
+        // The sender changed routes before we noticed. Pull its missing
+        // changes over that exact route, even if our own choice differs.
+        if (this.remote && this.kind !== 'tab') this.requestState();
+        return;
+      }
       if (o.t === 'editCheck') {
         // A missing final edit has no later update to expose a gap. A pure
         // deletion does not advance the Yjs clock, so check that separately.
@@ -155,8 +194,7 @@ class Link {
       }
       if (o.t === 'pong') return;
       if (o.t === 'hello') { this.remote = o; this.hub.emitStatus(); }
-      // Indexed ink is safe on every route. Never wait for the first route
-      // when a healthy backup has already delivered the points.
+      // Frames already in transit can arrive out of order across a switch.
       const indexed = (o.t === 'live' && Number.isSafeInteger(o.from)) || o.t === 'inkSync' || o.t === 'inkNeed' || (o.t === 'liveEnd' && o.indexed);
       if (Number.isSafeInteger(o.seq) && o.sender) {
         const key = o.sender + ':' + o.t;
@@ -222,13 +260,18 @@ class Link {
 export class Hub {
   constructor(doc, me) {
     this.doc = doc; this.me = me; this.links = new Set();
+    this.primary = new Map();
     this.listeners = { ephemeral: [], status: [] };
     this.seq = 0; this.latest = new Map();
     this.peerState = 'off'; this.peerError = '';
     const deletes = [];
     let checkTimer;
     doc.on('update', (u, origin, _, txn) => {
-      for (const l of this.links) if (l !== origin && !(origin instanceof Link && l.kind !== 'tab' && l.remote && l.remote.id === origin.remote?.id)) l.sendBin(T_UPDATE, u);
+      for (const l of this.links) {
+        if (l === origin || !this.isPrimary(l)) continue;
+        if (origin instanceof Link && l.kind !== 'tab' && l.remote?.id === origin.remote?.id) continue;
+        l.sendBin(T_UPDATE, u);
+      }
       if (!txn?.local || !this.links.size) return;
       // One small checkpoint per burst, even during continuous drawing.
       // Sample up to 32 transactions. The regular full sync remains a fallback.
@@ -253,6 +296,7 @@ export class Hub {
       lastTick = now;
       if (resumed && !hid) this.wake();
       else this.probeRelay(resumed);
+      if (!hid) this.checkPaths(now, resumed);
       if (now - (this.lastPeerPing || 0) < 1900 && !resumed) return;
       this.lastPeerPing = now;
       for (const l of [...this.links]) {
@@ -299,7 +343,7 @@ export class Hub {
   // Интернет вернулся или вкладку снова открыли: если прямой связи нет — пробуем сразу, не ждём таймера
   wake() {
     if (this.stopped) return;
-    for (const l of this.links) l.lastProbe = Date.now();
+    for (const l of this.links) { l.lastProbe = Date.now(); l.pendingProbe = null; }
     this.lastPeerPing = 0;
     if (this.relay && !this.relay.ws) this.connectRelay();
     else if (this.relay?.ws?.readyState > 1) this.relay.restart();
@@ -312,8 +356,51 @@ export class Hub {
   }
   on(ev, f) { this.listeners[ev].push(f); }
   onEphemeral(o, link) { for (const f of this.listeners.ephemeral) f(o, link); }
-  emitStatus() { for (const f of this.listeners.status) f(this.status()); }
-  helloMsg() { return { t: 'hello', id: this.me.id, name: this.me.name, color: this.me.color, indexedInk: true, chunkWindow: true }; }
+  hasBackup(link) {
+    for (const l of this.links) {
+      if (l.alive && l.kind !== 'tab' && l.kind !== 'relay' && l.remote?.id === link.remote.id) return true;
+    }
+    return false;
+  }
+  checkPaths(now, reset = false) {
+    const writing = now - this.relay?.lastInk < 1500;
+    // Sample on live packets as well as the idle timer. Never send a
+    // probe per point, and keep only one outstanding probe per link.
+    if (!reset && now - this.lastPathCheck < (writing ? 180 : 490)) return;
+    this.lastPathCheck = now;
+    for (const l of this.links) {
+      if (l.kind !== 'relay' || !l.remote?.pathCheck) continue;
+      if (l.pathSlow || this.hasBackup(l)) l.checkPath(now, writing, reset);
+      else l.pendingProbe = null;
+    }
+  }
+  healthy(l) {
+    return l.alive && !l.stalled && !l.sendStalled &&
+      (l.kind !== 'relay' || (!this.relay?.slow && !l.pathSlow && this.relay?.ws?.readyState === 1));
+  }
+  emitStatus() {
+    // Choose separately for each participant. A third person who only has
+    // WebRTC must not disappear when the first two have a working relay.
+    const previous = this.primary, next = new Map();
+    const rank = l => (this.healthy(l) ? 0 : 2) + (l.kind === 'relay' ? 0 : 1);
+    for (const l of this.links) {
+      if (!l.alive || l.kind === 'tab' || !l.remote) continue;
+      const old = next.get(l.remote.id);
+      if (!old || rank(l) < rank(old)) next.set(l.remote.id, l);
+    }
+    this.primary = next;
+    for (const [id,l] of next) {
+      if (l === previous.get(id)) continue;
+      l.requestState();
+      if (previous.has(id)) {
+        l.sendJSON({ t:'resume' });
+        this.onEphemeral({t:'routeChanged'}, l);
+      }
+    }
+    const status = this.status();
+    for (const f of this.listeners.status) f(status);
+  }
+  helloMsg() { return { t: 'hello', id: this.me.id, name: this.me.name, color: this.me.color, indexedInk: true, chunkWindow: true, pathCheck:true }; }
   // Самопроверка: каждый обменивается «что у меня есть» и получает то, чего не хватает.
   // Если какое-то сообщение потерялось (оборвалась связь посреди передачи), записи всё равно дойдут — сами, без перезахода.
   missing() { const st = this.doc.store; return !!(st.pendingStructs || st.pendingDs); }
@@ -322,13 +409,11 @@ export class Hub {
     this.resyncT = setTimeout(() => {
       this.resyncT = 0;
       const sv = Y.encodeStateVector(this.doc);
-      for (const l of this.links) if (l.alive && l.kind !== 'tab') l.requestState(sv);
+      for (const l of this.primary.values()) l.requestState(sv);
     }, delay);
   }
   isPrimary(link) {
-    if (link.kind === 'tab' || !link.remote) return true;
-    for (const l of this.links) if (l.alive && l.kind !== 'tab' && l.remote && l.remote.id === link.remote.id) return l === link;
-    return true;
+    return link.alive && (link.kind === 'tab' || this.primary.get(link.remote?.id) === link);
   }
   aliveFor(id) { for (const l of this.links) if (l.alive && l.remote && l.remote.id === id && l.kind !== 'tab') return l; return null; }
   status() {
@@ -338,22 +423,19 @@ export class Hub {
     let nostrOpen = 0, nostrTotal = 0;
     try { const socks = this.getRelaySockets ? this.getRelaySockets() : {}; for (const ws of Object.values(socks)) { nostrTotal++; if (ws && ws.readyState === 1) nostrOpen++; } } catch {}
     const relayOpen = !!(this.relay && this.relay.ws && this.relay.ws.readyState === 1);
-    const healthy = new Set();
-    for (const l of this.links) {
-      if (l.alive && l.remote && l.kind !== 'tab' && !l.stalled && !l.sendStalled &&
-          !(l.kind === 'relay' && this.relay?.slow)) healthy.add(l.remote.id);
-    }
-    const delayed = [...seen.keys()].some(id => !healthy.has(id));
+    for (const [id,p] of seen) p.primary = this.primary.get(id)?.kind;
+    const delayed = [...this.primary.values()].some(l => !this.healthy(l));
     return { peers: [...seen.values()], delayed, tabs, peerState: this.peerState, peerError: this.peerError, nostrOpen, nostrTotal, relayOpen, startedAt: this.startedAt || 0, online: !!this.startedAt };
   }
   broadcast(o) {
-    if (this.relay && (o.t === 'live' || o.t === 'inkSync')) {
+    if (this.relay && (o.t === 'live' || o.t === 'inkHead' || o.t === 'inkSync')) {
       this.relay.lastInk = Date.now();
       if (o.from === 0) this.probeRelay();
+      this.checkPaths(this.relay.lastInk);
     }
     const ordered = ['cur', 'pv', 'summon', 'view', 'inkHead'].includes(o.t);
     const s = JSON.stringify(ordered ? { ...o, sender: this.me.id, seq: ++this.seq } : o);
-    for (const l of this.links) if (l.alive) try { l.pipe.send(s); } catch {}
+    for (const l of this.links) if (l.alive && (o.t === 'hello' || this.isPrimary(l))) try { l.pipe.send(s); } catch {}
   }
   addPipe(pipe, kind) {
     const l = new Link(this, pipe, kind);
@@ -382,8 +464,8 @@ export class Hub {
     this.startNostr(room);
     this.tryHost();
   }
-  // --- Через наш сервер (lodl.ru). Работает всегда, когда открывается сам сайт: обычный защищённый канал к серверу в Москве,
-  // без чужих служб. Сервер пересылает куски между участниками доски. Всё зашифровано ключом из ссылки на доску
+  // --- Основной путь через сервер lodl.ru. При сбое используется готовый канал WebRTC.
+  // Сервер пересылает куски между участниками доски. Всё зашифровано ключом из ссылки на доску
   // (часть ссылки после # браузер серверу не отправляет), поэтому сервер содержимое не видит.
   async startRelay(room) {
     if (typeof WebSocket === 'undefined' || typeof location === 'undefined' || !/^https?:$/.test(location.protocol) || !globalThis.crypto?.subtle) return;
