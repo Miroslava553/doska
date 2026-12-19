@@ -20,7 +20,7 @@ require('nodemailer').createTransport = () => ({sendMail:async m=>{
   subject=m.subject;
   return {accepted:[m.to], rejected:[]};
 }});
-const {server,db} = require('../index.js');
+const {server,db,shutdown} = require('../index.js');
 server.listen(0,'127.0.0.1');
 await once(server,'listening');
 const url='http://127.0.0.1:'+server.address().port+'/';
@@ -94,8 +94,11 @@ async function browser(label) {
     await click('.flight-actions button:last-child');await click('.flight-submit');
     await wait("!!document.querySelector('.flight-modal .err').textContent");await click('.flight-close');
     await click('.flight-actions button');await click('.name-cancel');
-    await click('.flight-tools [data-tool=shapes]');
-    await wait("!!document.querySelector('[data-tool=shapes][aria-pressed=true]')");
+    assert.ok(await ev(`(()=>{
+      const art=document.querySelector('svg.flight-tools[aria-hidden=true]');
+      return art && getComputedStyle(art).pointerEvents==='none' &&
+        !art.querySelector('button,[tabindex],[aria-pressed],a');
+    })()`),'home artwork is decorative');
     await click('.flight-footer button');await click('.fb-x');
     console.log('PASS guest, responsive home, login, invalid join, cancel, toolbar, feedback');
   }
@@ -223,7 +226,7 @@ try {
 } finally {
   for(const ws of sockets)ws.close();
   for(const child of children)child.kill();
-  server.closeAllConnections();server.close();db.close();
+  await shutdown();
   if(path.dirname(root)===path.resolve(os.tmpdir()) && path.basename(root).startsWith('lodl-library-test-'))
     await fs.rm(root,{recursive:true,force:true,maxRetries:5,retryDelay:200});
 }

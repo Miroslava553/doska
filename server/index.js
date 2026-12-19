@@ -12,7 +12,6 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
-const Y = require('yjs');
 const mail = require('./mail.js');
 
 const env = process.env;
@@ -476,7 +475,9 @@ route('PUT', /^\/api\/blob\/([A-Za-z0-9_-]{1,64})$/, async ({ req, user, m }) =>
   const me = meJson(user); if (me.used + len > QUOTA) throw fail(413, 'Место в Материалах закончилось');
   const body = await readBody(req, max);
   fs.mkdirSync(path.dirname(blobPath(user, m[1])), { recursive: true });
-  fs.writeFileSync(blobPath(user, m[1]) + '.tmp', body); fs.renameSync(blobPath(user, m[1]) + '.tmp', blobPath(user, m[1]));
+  const dest = blobPath(user, m[1]), temp = dest + '.' + rnd(8) + '.tmp';
+  try { await fs.promises.writeFile(temp,body); fs.renameSync(temp,dest); }
+  catch (e) { await fs.promises.unlink(temp).catch(()=>{}); throw e; }
   q('INSERT OR REPLACE INTO blobs (user, id, size, type, t) VALUES (?,?,?,?,?)').run(user, m[1], body.length, String(req.headers['content-type'] || 'application/octet-stream').slice(0, 80), now());
   return { ok: true };
 });
@@ -488,8 +489,10 @@ route('GET', /^\/api\/blob\/([A-Za-z0-9_-]{1,64})$/, ({ user, m, res }) => {
 route('DELETE', /^\/api\/blob\/([A-Za-z0-9_-]{1,64})$/, ({ user, m }) => { q('DELETE FROM blobs WHERE user = ? AND id = ?').run(user, m[1]); fs.rm(blobPath(user, m[1]), { force: true }, () => {}); return { ok: true }; });
 // облако: доски (состояние Yjs, объединяется с тем, что уже лежит на сервере)
 const BOARD_MAX = 40 * 1024 * 1024;
-route('GET', /^\/api\/board\/([a-z0-9-]{14})$/, ({ m, res }) => {
+const saveBoard = require('./board-merge.js')(db, BOARD_MAX, fail, log);
+route('GET', /^\/api\/board\/([a-z0-9-]{14})$/, async ({ m, res }) => {
   if (!okRoom(m[1])) throw fail(400, 'Неверный код доски');
+  await saveBoard.wait(m[1]);
   const b = q('SELECT state FROM boards WHERE room = ?').get(m[1]);
   const buf = b ? Buffer.from(b.state) : Buffer.alloc(0);
   res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': buf.length, 'Cache-Control': 'no-store' }); res.end(buf); return undefined;
@@ -498,13 +501,7 @@ route('POST', /^\/api\/board\/([a-z0-9-]{14})$/, async ({ req, m, user }) => {
   if (!okRoom(m[1])) throw fail(400, 'Неверный код доски');
   if (!limit('board:' + user, 600, 3600e3)) throw fail(429, 'Слишком часто');
   const up = await readBody(req, BOARD_MAX); if (!up.length) return { ok: true };
-  const old = q('SELECT state FROM boards WHERE room = ?').get(m[1]);
-  let merged;
-  try { merged = old ? Buffer.from(Y.mergeUpdates([new Uint8Array(old.state), new Uint8Array(up)])) : up; const d = new Y.Doc(); Y.applyUpdate(d, merged); d.destroy(); }
-  catch { throw fail(400, 'Повреждённые данные доски'); }
-  if (merged.length > BOARD_MAX) throw fail(413, 'Доска слишком большая');
-  q('INSERT OR REPLACE INTO boards (room, state, size, t) VALUES (?,?,?,?)').run(m[1], merged, merged.length, now());
-  return { ok: true, size: merged.length };
+  return saveBoard(m[1],up);
 });
 
 // Файлы сайта. На сервере их отдаёт Caddy, а это нужно для проверок и на случай, если Caddy не настроен.
@@ -610,10 +607,29 @@ async function handle(req, res) {
 
 const server = http.createServer((req, res) => { handle(req, res).catch((e) => { log('fatal', e); try { res.destroy(); } catch {} }); });
 server.requestTimeout = 10 * 60e3;
-require('./relay.js').attach(server, log); // связь участников доски через наш сервер, когда напрямую не соединиться
+const relay = require('./relay.js').attach(server, log);
+async function shutdown() {
+  const closed = new Promise(resolve => server.close(resolve));
+  for (const ws of relay.wss.clients) ws.terminate();
+  relay.close();
+  await closed;
+  await saveBoard.wait();
+  db.close();
+}
 if (require.main === module) {
+  process.once('SIGTERM', () => {
+    setTimeout(() => process.exit(1), 25000).unref();
+    shutdown().then(() => process.exit(0), () => process.exit(1));
+  });
+  const delay = require('node:perf_hooks').monitorEventLoopDelay({resolution:20});
+  delay.enable();
+  setInterval(() => {
+    const max = Math.round(delay.max/1e6);
+    if (max > 150) log('server-delay-ms',{max,p99:Math.round(delay.percentile(99)/1e6)});
+    delay.reset();
+  },30000).unref();
   server.listen(PORT, '127.0.0.1', () => log(`Lodl на ${PORT}, сайт ${SITE}, ЮKassa ${SHOP ? 'есть' : 'нет'}, автоплатежи ${AUTOPAY ? 'да' : 'нет'}, почта ${mail.ready() ? 'есть' : 'нет'}`));
   const tick = () => renewTick().catch((e) => log('tick', e.stack || e));
   setTimeout(tick, 5000); setInterval(tick, 5 * MIN);
 }
-module.exports = { server, renewTick, db, addPeriod, giftTick };
+module.exports = { server, renewTick, db, addPeriod, giftTick, shutdown };

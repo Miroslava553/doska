@@ -1,4 +1,4 @@
-// Связь через наш сервер: запасной путь, когда прямое соединение между репетитором и учеником не получается
+// Связь через наш сервер: основной путь между репетитором и учеником
 // (мобильный интернет, школьный или рабочий Wi-Fi). Сервер только пересылает куски между участниками одной доски.
 // Содержимое зашифровано в браузере ключом из ссылки на доску, а ссылка на сервер не попадает, поэтому сервер его не видит.
 'use strict';
@@ -42,11 +42,12 @@ function attach(server, log = () => {}) {
       if (!dst || dst === ws || dst.readyState !== 1) return;
       // Rejoining requests the missing document and active ink. Continuing to
       // silently drop individual chunks would leave holes on a connected board.
-      if (dst.bufferedAmount > STUCK) { dst.terminate(); return; }
+      if (dst.bufferedAmount > STUCK) { log('relay-backlog-bytes',dst.bufferedAmount); dst.terminate(); return; }
       const out = Buffer.from(data); out.writeUInt32BE(id, 0); // получатель видит, от кого
       dst.send(out, { binary: true });
     });
-    ws.on('close', () => {
+    ws.on('close', (code) => {
+      if (code !== 1000 && code !== 1001) log('relay-closed',code);
       r.delete(id);
       if (!r.size) rooms.delete(room);
       else for (const o of r.values()) say(o, { t: 'leave', id });

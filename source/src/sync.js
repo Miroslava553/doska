@@ -1,15 +1,14 @@
 // Синхронизация: Yjs-документ + «эфемерные» сообщения (курсоры, рисуемые штрихи, лазер)
-// по любым двусторонним каналам: PeerJS (авто), Nostr, наш сервер (запасной путь), ручной WebRTC (обмен кодами), BroadcastChannel (вкладки).
+// Сначала сервер Lodl, в резерве WebRTC. BroadcastChannel связывает локальные вкладки.
 import * as Y from 'yjs';
 import { Peer } from 'peerjs';
+import { Delivery, chooseRoute } from './delivery.js';
 
 const T_SV = 1, T_UPDATE = 2, T_CHUNK = 3, T_WINDOW = 4;
 const CHUNK = 15000;
 // Browser bufferedAmount excludes the OS, router and the recipient's link.
 // Bound the bytes ahead of the live pen all the way to the other browser.
 const WINDOW = 4;
-const PATH_TIMEOUT = 1000;
-const INK_PATH_TIMEOUT = 600;
 
 export const ICE_SERVERS = [
   { urls: 'stun:stun.l.google.com:19302' },
@@ -33,6 +32,9 @@ class Link {
     // BroadcastChannel multiplexes several senders onto the same Link.
     this.transferId = Math.floor(Math.random() * 0x100000000);
     this.remote = null; // hello собеседника
+    this.delivery = new Delivery();
+    this.number = ++hub.serial;
+    this.lastInkRx = this.lastInkSent = 0;
     this.lastRx = Date.now(); this.pings = false; this.remoteHidden = false; // проверка «жив ли канал»
     pipe.onmessage = (d) => {
       if (!this.alive) return;
@@ -57,16 +59,23 @@ class Link {
   // The server can answer WebSocket pings even if encrypted board packets
   // stop reaching the other participant. Check that full round trip too.
   checkPath(now, writing, reset) {
-    if (reset) this.pendingProbe = null;
-    const timeout = writing ? INK_PATH_TIMEOUT : PATH_TIMEOUT;
-    if (this.pendingProbe) {
-      if (now - this.pendingProbe.at < timeout) return;
-      this.goodProbes = 0;
-      if (!this.pathSlow) { this.pathSlow = true; this.hub.emitStatus(); }
+    const p = this.delivery;
+    if (reset) p.reset();
+    const id = p.probe(now, writing);
+    if (id) this.sendJSON({ t:'pathCheck', id, ink:this.lastInkSent });
+    const was = p.slow;
+    p.check(now, writing);
+    if (!was && p.slow) {
+      this.hub.record('timeout',this);
+      this.hub.emitStatus();
+      this.repair(now);
     }
-    const id = this.probeSeq = (this.probeSeq || 0) + 1;
-    this.pendingProbe = { id, at: now, timeout };
-    this.sendJSON({ t:'pathCheck', id });
+  }
+  repair(now) {
+    if (!this.hub.isPrimary(this) || now - (this.repaired || 0) < 1200) return;
+    this.repaired = now;
+    this.sendJSON({t:'resume'});
+    this.requestState();
   }
   sendBin(type, payload) {
     if (!this.alive) return;
@@ -112,6 +121,12 @@ class Link {
     clearTimeout(this.inFlight.get(key));
     this.inFlight.delete(key);
     try { this.pump(); } catch { this.close(); }
+    if (!this.inFlight.size && !this.bulk.length && this.deferredCheck) {
+      // Ask for a fresh vector after finishing a large transfer. Reusing an
+      // old vector here would send the entire image a second time.
+      this.deferredCheck = false;
+      this.sendJSON({t:'stateReady'});
+    }
   }
   sendJSON(o) { if (this.alive) try { this.pipe.send(JSON.stringify(o)); } catch (e) { console.warn(e); } }
   ping(hid) { this.sendJSON({ t:'ping', hid, needHello: !this.remote || !!this.stalled, stalled: this.stalled }); }
@@ -123,7 +138,7 @@ class Link {
     for (const [id,c] of this.chunks) {
       const age = Date.now() - c.t;
       if (age > 60000) this.chunks.delete(id);
-      if (age < 4000) {
+      if (age < 4000 && Date.now() - c.started < 8000) {
         this.stateTimer = setTimeout(() => this.requestState(), 500);
         return;
       }
@@ -135,26 +150,41 @@ class Link {
     if (typeof d === 'string') {
       let o; try { o = JSON.parse(d); } catch { return; }
       if (!o || typeof o !== 'object') return;
+      if (o.t === 'standby') {
+        if (this.kind === 'relay' && this.remote?.standby) this.hub.negotiate(this,o);
+        return;
+      }
       if (o.t === 'chunkAck') { this.ack(o.key); return; }
       if (o.t === 'pathCheck') {
-        if (this.kind === 'relay' && Number.isSafeInteger(o.id)) this.sendJSON({ t:'pathAck', id:o.id });
+        if (this.kind !== 'tab' && Number.isSafeInteger(o.id)) this.sendJSON({ t:'pathAck', id:o.id, ink:this.lastInkRx });
         return;
       }
       if (o.t === 'pathAck') {
-        if (!this.pendingProbe || o.id !== this.pendingProbe.id) return;
-        if (Date.now() - this.pendingProbe.at >= this.pendingProbe.timeout) return;
-        this.pendingProbe = null;
-        // Do not switch back on one lucky response from an unstable route.
-        if (this.pathSlow && ++this.goodProbes >= 2) {
-          this.pathSlow = false;
-          this.hub.emitStatus();
+        const p = this.delivery, was = p.slow, now = Date.now();
+        if (!p.ack(o.id, now)) return;
+        this.hub.record('ack',this,{ms:p.rtt, ink:Number.isSafeInteger(o.ink) ? o.ink : 0});
+        if (this.inkWaiting && o.ink >= this.inkWaiting.n) this.inkWaiting = null;
+        if (this.inkWaiting && now - this.inkWaiting.at > Math.max(650, p.rtt*2)) {
+          this.repair(now);
+          this.inkWaiting = null;
         }
+        if (was && !p.slow) this.repair(now);
+        if (was !== p.slow || p.good <= 2 || this.hub.primary.get(this.remote?.id)?.delivery.slow) this.hub.emitStatus();
+        return;
+      }
+      if (o.t === 'stateReady') {
+        if (this.remote && this.kind !== 'tab') this.requestState();
         return;
       }
       if (o.t === 'resume') {
         // The sender changed routes before we noticed. Pull its missing
         // changes over that exact route, even if our own choice differs.
-        if (this.remote && this.kind !== 'tab') this.requestState();
+        if (this.remote && this.kind !== 'tab' && Date.now() - (this.resumed || 0) > 400) {
+          this.resumed = Date.now();
+          this.requestState();
+          this.hub.replay(this);
+          this.hub.onEphemeral({t:'routeChanged'}, this);
+        }
         return;
       }
       if (o.t === 'editCheck') {
@@ -193,7 +223,17 @@ class Link {
         return;
       }
       if (o.t === 'pong') return;
-      if (o.t === 'hello') { this.remote = o; this.hub.emitStatus(); }
+      if (o.t === 'hello') {
+        this.remote = o;
+        this.hub.emitStatus();
+        if (this.probes()) this.checkPath(Date.now(),true,false);
+        if (this.kind === 'relay' && o.standby && this.hub.me.id < o.id) this.hub.scheduleStandby(this);
+      }
+      if (o.t === 'live' || o.t === 'inkSync') {
+        if (Number.isSafeInteger(o.ink)) this.lastInkRx = Math.max(this.lastInkRx,o.ink);
+        this.hub.lastInk = this.lastRx;
+        this.hub.record('receive',this,{ink:this.lastInkRx});
+      }
       // Frames already in transit can arrive out of order across a switch.
       const indexed = (o.t === 'live' && Number.isSafeInteger(o.from)) || o.t === 'inkSync' || o.t === 'inkNeed' || (o.t === 'liveEnd' && o.indexed);
       if (Number.isSafeInteger(o.seq) && o.sender) {
@@ -215,7 +255,7 @@ class Link {
       if (c && c.parts.length !== total) return;
       if (type === T_WINDOW) this.sendJSON({ t: 'chunkAck', key: id + ':' + i });
       if (this.completed.has(id)) return;
-      if (!c) { c = { parts: new Array(total), got: 0 }; this.chunks.set(id, c); }
+      if (!c) { c = { parts: new Array(total), got: 0, started:Date.now() }; this.chunks.set(id, c); }
       if (!c.parts[i]) { c.parts[i] = u8.slice(9); c.got++; }
       c.t = Date.now();
       for (const [k, v] of this.chunks) if (Date.now() - (v.t || 0) > 60000) this.chunks.delete(k); // недошедшие куски не копим
@@ -232,6 +272,10 @@ class Link {
     }
     const payload = u8.subarray(1);
     if (type === T_SV) {
+      if (this.remote?.directCheck && (this.inFlight.size || this.bulk.length)) {
+        this.deferredCheck = true;
+        return;
+      }
       // тот же запрос недавно уже получил ответ (большая передача ещё идёт) — не шлём всё заново
       const key = payload.join(',');
       if (this.lastSvKey === key && Date.now() - this.lastSvAt < (this.remote?.chunkWindow ? 120 : 5000)) return;
@@ -240,13 +284,19 @@ class Link {
     } else if (type === T_UPDATE) {
       Y.applyUpdate(this.hub.doc, payload, this);
       // пришло изменение, а того, на чём оно держится, у нас нет (что-то потерялось в пути) — сразу просим недостающее
-      if (this.hub.missing()) this.hub.resync(400);
+      if (this.hub.missing()) { this.hub.record('gap',this); this.hub.resync(160); }
     }
+  }
+  probes() {
+    return this.kind !== 'tab' && (this.kind === 'relay' ? this.remote?.pathCheck : this.remote?.directCheck);
   }
   closed() {
     if (!this.alive) return;
     this.alive = false;
+    this.hub.record('closed',this);
     clearTimeout(this.stateTimer);
+    clearTimeout(this.standbyTimer);
+    this.negotiating?.close();
     for (const timer of this.inFlight.values()) clearTimeout(timer);
     this.inFlight.clear(); this.bulk.length = 0; this.chunks.clear();
     this.hub.links.delete(this);
@@ -261,12 +311,25 @@ export class Hub {
   constructor(doc, me) {
     this.doc = doc; this.me = me; this.links = new Set();
     this.primary = new Map();
+    this.serial = this.inkSeq = this.lastInk = 0;
+    this.events = [];
+    this.eventIndex = 0;
+    this.recent = [];
     this.listeners = { ephemeral: [], status: [] };
     this.seq = 0; this.latest = new Map();
     this.peerState = 'off'; this.peerError = '';
     const deletes = [];
     let checkTimer;
     doc.on('update', (u, origin, _, txn) => {
+      if (txn?.local && this.links.size) {
+        // Replay the original Yjs operations, never recreate objects with new IDs.
+        // Include undo/delete operations and don't replay across a large edit.
+        if (u.length > 4096) this.recent.length = 0;
+        else {
+          this.recent.push({at:Date.now(),u});
+          if (this.recent.length > 32) this.recent.shift();
+        }
+      }
       for (const l of this.links) {
         if (l === origin || !this.isPrimary(l)) continue;
         if (origin instanceof Link && l.kind !== 'tab' && l.remote?.id === origin.remote?.id) continue;
@@ -315,26 +378,40 @@ export class Hub {
           l.close();
         }
       }
-    }, 500);
+    }, 250);
     if (typeof window !== 'undefined') {
       const wake = () => this.wake();
       window.addEventListener('online', wake);
-      window.addEventListener('pageshow', e => { if (e.persisted) wake(); });
+      // Some browsers freeze a page in the back/forward cache while its
+      // socket is still open. Explicitly leave on navigation, never on blur.
+      window.addEventListener('pagehide', () => {
+        this.suspended = true;
+        if (this.relay) {
+          clearTimeout(this.relay.timer);
+          this.relay.ws?.close(1000);
+        }
+        for (const l of [...this.links]) if (l.kind!=='tab' && l.kind!=='relay') l.close();
+      });
+      window.addEventListener('pageshow', e => {
+        if (e.persisted || this.suspended) { this.suspended=false; wake(); }
+      });
       document.addEventListener('visibilitychange', () => { if (!document.hidden) wake(); });
     }
   }
-  probeRelay(force = false) {
+  probeRelay(force = false, penDown = false) {
     const r = this.relay;
     if (r?.ws?.readyState !== 1 || !r.heartbeat || this.stopped) return;
-    const now = Date.now(), writing = now - r.lastInk < 4500;
+    const now = Date.now(), writing = now - this.lastInk < 4500;
     const slow = !force && !!r.waitingSince && now - r.waitingSince >= 1500;
     if (slow !== r.slow) { r.slow = slow; this.emitStatus(); }
     // Incoming ink alone says nothing about whether our uplink still works.
-    if (!force && r.waitingSince && now - r.waitingSince >= (writing ? 2500 : 3500)) {
-      r.restart();
+    if (!force && r.waitingSince && now - r.waitingSince >= (writing ? 3250 : 4000)) {
+      r.restart('server-timeout');
       return;
     }
-    if (force || now - r.lastCheck >= (writing ? 750 : r.pipes.size ? 1000 : 6000)) {
+    // On pen-down shorten the idle gap without resetting an unanswered ping.
+    const interval = penDown && !r.waitingSince ? 200 : writing ? 750 : r.pipes.size ? 1000 : 6000;
+    if (force || now - r.lastCheck >= interval) {
       if (force || !r.waitingSince) r.waitingSince = now;
       r.lastCheck = now;
       try { r.ws.send('ping'); } catch { r.restart(); }
@@ -342,8 +419,9 @@ export class Hub {
   }
   // Интернет вернулся или вкладку снова открыли: если прямой связи нет — пробуем сразу, не ждём таймера
   wake() {
-    if (this.stopped) return;
-    for (const l of this.links) { l.lastProbe = Date.now(); l.pendingProbe = null; }
+    if (this.stopped || this.suspended) return;
+    this.record('wake');
+    for (const l of this.links) { l.lastProbe = Date.now(); l.delivery.reset(); }
     this.lastPeerPing = 0;
     if (this.relay && !this.relay.ws) this.connectRelay();
     else if (this.relay?.ws?.readyState > 1) this.relay.restart();
@@ -356,43 +434,64 @@ export class Hub {
   }
   on(ev, f) { this.listeners[ev].push(f); }
   onEphemeral(o, link) { for (const f of this.listeners.ephemeral) f(o, link); }
-  hasBackup(link) {
-    for (const l of this.links) {
-      if (l.alive && l.kind !== 'tab' && l.kind !== 'relay' && l.remote?.id === link.remote.id) return true;
-    }
-    return false;
+  // Session-only diagnostics. Never store names, IDs, board keys or pen coordinates.
+  record(event,l,fields) {
+    this.events[this.eventIndex++ % 1024] = {at:Math.round(performance.now()),event,link:l?.number,via:l?.kind,...fields};
+  }
+  diagnostics() {
+    const i = this.eventIndex % 1024;
+    return {version:typeof __VERSION__ === 'string' ? __VERSION__ : '',events:this.events.slice(i).concat(this.events.slice(0,i))};
+  }
+  replay(link) {
+    const recent = this.recent.filter(e => Date.now()-e.at < 8000).map(e=>e.u);
+    if (recent.length) link.sendBin(T_UPDATE,Y.mergeUpdates(recent));
   }
   checkPaths(now, reset = false) {
-    const writing = now - this.relay?.lastInk < 1500;
-    // Sample on live packets as well as the idle timer. Never send a
-    // probe per point, and keep only one outstanding probe per link.
-    if (!reset && now - this.lastPathCheck < (writing ? 180 : 490)) return;
-    this.lastPathCheck = now;
+    const writing = now - this.lastInk < 2000;
     for (const l of this.links) {
-      if (l.kind !== 'relay' || !l.remote?.pathCheck) continue;
-      if (l.pathSlow || this.hasBackup(l)) l.checkPath(now, writing, reset);
-      else l.pendingProbe = null;
+      if (l.probes()) l.checkPath(now, writing, reset);
+    }
+    // A server pong by itself cannot repair broken room forwarding. Rejoin
+    // once, with a cooldown, without disconnecting unrelated healthy peers.
+    const r = this.relay;
+    if (!r || r.ws?.readyState !== 1 || !r.pipes.size || now - (r.rejoined || 0) < 15000) return;
+    const dead = [...r.pipes.values()].every(({link:l}) => {
+      if (!l?.remote) return l && (r.noDataSince ? now-r.noDataSince > 2600 : now-l.lastRx > 7000);
+      const p=l.delivery;
+      if (p.lost && p.since && now-l.lastRx>1500) r.noDataSince ||= p.since;
+      // Slow links can have several probes in flight. Progress is measured
+      // from the latest valid reply, not just the oldest pending request.
+      const quiet = now - Math.max(p.since,p.at);
+      return p.lost && p.since && quiet > (now-l.lastRx>1500 ? 2600 : 3500) && !l.remoteHidden;
+    });
+    if (dead) {
+      r.rejoined = now;
+      r.restart('peer-timeout');
     }
   }
   healthy(l) {
-    return l.alive && !l.stalled && !l.sendStalled &&
-      (l.kind !== 'relay' || (!this.relay?.slow && !l.pathSlow && this.relay?.ws?.readyState === 1));
+    return l.alive && !l.stalled && !l.sendStalled && !l.delivery.slow &&
+      (!l.probes() || !!l.delivery.at) &&
+      (l.kind !== 'relay' || (!this.relay?.slow && this.relay?.ws?.readyState === 1));
   }
   emitStatus() {
     // Choose separately for each participant. A third person who only has
     // WebRTC must not disappear when the first two have a working relay.
     const previous = this.primary, next = new Map();
-    const rank = l => (this.healthy(l) ? 0 : 2) + (l.kind === 'relay' ? 0 : 1);
+    const candidates = new Map();
     for (const l of this.links) {
       if (!l.alive || l.kind === 'tab' || !l.remote) continue;
-      const old = next.get(l.remote.id);
-      if (!old || rank(l) < rank(old)) next.set(l.remote.id, l);
+      if (!candidates.has(l.remote.id)) candidates.set(l.remote.id,[]);
+      candidates.get(l.remote.id).push(l);
     }
+    for (const [id,links] of candidates) next.set(id,chooseRoute(links,previous.get(id),Date.now()));
     this.primary = next;
     for (const [id,l] of next) {
       if (l === previous.get(id)) continue;
+      this.record('route',l,{previous:previous.get(id)?.number});
       l.requestState();
       if (previous.has(id)) {
+        this.replay(l);
         l.sendJSON({ t:'resume' });
         this.onEphemeral({t:'routeChanged'}, l);
       }
@@ -400,7 +499,59 @@ export class Hub {
     const status = this.status();
     for (const f of this.listeners.status) f(status);
   }
-  helloMsg() { return { t: 'hello', id: this.me.id, name: this.me.name, color: this.me.color, indexedInk: true, chunkWindow: true, pathCheck:true }; }
+  helloMsg() { return { t:'hello', id:this.me.id, name:this.me.name, color:this.me.color, indexedInk:true, chunkWindow:true, pathCheck:true, directCheck:true, standby:!!this.rtcAvailable }; }
+  // Use the encrypted room itself to negotiate a backup when external
+  // signalling is unreachable. The lower ID makes the only offer.
+  scheduleStandby(link, delay=1800) {
+    if (!this.rtcAvailable || !link.alive || link.standbyTimer || this.stopped) return;
+    link.standbyTimer=setTimeout(()=>{
+      link.standbyTimer=null;
+      if (![...this.links].some(l=>l.kind!=='relay' && l.kind!=='tab' && l.remote?.id===link.remote.id))
+        this.negotiate(link);
+      this.scheduleStandby(link,30000);
+    },delay);
+  }
+  async negotiate(link,msg) {
+    if (!this.rtcAvailable || !link.alive || this.stopped) return;
+    const offerer = this.me.id < link.remote.id;
+    if (msg && (typeof msg.sdp!=='string' || msg.sdp.length>32000 || msg.type!==(offerer?'answer':'offer'))) return;
+    let pc=link.negotiating;
+    try {
+      if (msg && offerer) {
+        if (pc && msg.n===link.offerId) await pc.setRemoteDescription({type:'answer',sdp:msg.sdp});
+        return;
+      }
+      if (pc || (!offerer && !msg)) return;
+      pc=link.negotiating=new RTCPeerConnection({iceServers:ICE_SERVERS});
+      const cancel=()=>{
+        if (link.negotiating===pc) { link.negotiating=null; pc.close(); }
+      };
+      const deadline=setTimeout(cancel,18000);
+      const attach=ch=>{
+        ch.onopen=()=>{
+          if (!link.alive || link.negotiating!==pc || this.stopped) return cancel();
+          clearTimeout(deadline);
+          link.negotiating=null;
+          const direct=this.addPipe(chanPipe(pc,ch),'rtc');
+          direct.onclose=()=>pc.close();
+        };
+      };
+      if (offerer) {
+        link.offerId=(link.offerId||0)+1;
+        attach(pc.createDataChannel('lodl',{ordered:true}));
+      } else {
+        pc.ondatachannel=e=>attach(e.channel);
+        await pc.setRemoteDescription({type:'offer',sdp:msg.sdp});
+      }
+      await pc.setLocalDescription(offerer ? await pc.createOffer() : await pc.createAnswer());
+      await waitIce(pc);
+      if (link.alive && link.negotiating===pc)
+        link.sendJSON({t:'standby',n:offerer?link.offerId:msg.n,type:pc.localDescription.type,sdp:pc.localDescription.sdp});
+    } catch {
+      if (pc && link.negotiating===pc) { link.negotiating=null; pc.close(); }
+      this.record('standby-unavailable',link);
+    }
+  }
   // Самопроверка: каждый обменивается «что у меня есть» и получает то, чего не хватает.
   // Если какое-то сообщение потерялось (оборвалась связь посреди передачи), записи всё равно дойдут — сами, без перезахода.
   missing() { const st = this.doc.store; return !!(st.pendingStructs || st.pendingDs); }
@@ -423,19 +574,34 @@ export class Hub {
     let nostrOpen = 0, nostrTotal = 0;
     try { const socks = this.getRelaySockets ? this.getRelaySockets() : {}; for (const ws of Object.values(socks)) { nostrTotal++; if (ws && ws.readyState === 1) nostrOpen++; } } catch {}
     const relayOpen = !!(this.relay && this.relay.ws && this.relay.ws.readyState === 1);
-    for (const [id,p] of seen) p.primary = this.primary.get(id)?.kind;
+    for (const [id,p] of seen) {
+      const link=this.primary.get(id);
+      p.primary = link?.kind;
+      p.delayed = !link || !this.healthy(link);
+      p.checking = link?.probes() && !link.delivery.at && !link.delivery.slow;
+      p.rtt = link?.delivery.rtt;
+    }
     const delayed = [...this.primary.values()].some(l => !this.healthy(l));
     return { peers: [...seen.values()], delayed, tabs, peerState: this.peerState, peerError: this.peerError, nostrOpen, nostrTotal, relayOpen, startedAt: this.startedAt || 0, online: !!this.startedAt };
   }
   broadcast(o) {
-    if (this.relay && (o.t === 'live' || o.t === 'inkHead' || o.t === 'inkSync')) {
-      this.relay.lastInk = Date.now();
-      if (o.from === 0) this.probeRelay();
-      this.checkPaths(this.relay.lastInk);
+    const pen = o.t === 'live' || o.t === 'inkSync';
+    if (pen || o.t === 'inkHead') {
+      this.lastInk = Date.now();
+      if (o.from === 0) this.probeRelay(false,true);
+      if (pen) o = {...o,ink:++this.inkSeq};
     }
     const ordered = ['cur', 'pv', 'summon', 'view', 'inkHead'].includes(o.t);
     const s = JSON.stringify(ordered ? { ...o, sender: this.me.id, seq: ++this.seq } : o);
-    for (const l of this.links) if (l.alive && (o.t === 'hello' || this.isPrimary(l))) try { l.pipe.send(s); } catch {}
+    for (const l of this.links) if (l.alive && (o.t === 'hello' || this.isPrimary(l))) try {
+      if (pen && l.kind !== 'tab') {
+        l.lastInkSent=o.ink;
+        if (l.remote?.directCheck) l.inkWaiting ||= {n:o.ink,at:this.lastInk};
+        this.record('send',l,{ink:o.ink});
+      }
+      l.pipe.send(s,o);
+    } catch { this.record('send-error',l); }
+    if (pen && o.from === 0) this.checkPaths(this.lastInk);
   }
   addPipe(pipe, kind) {
     const l = new Link(this, pipe, kind);
@@ -480,23 +646,24 @@ export class Hub {
   }
   connectRelay() {
     const R = this.relay;
-    if (!R || this.stopped) return;
+    if (!R || this.stopped || this.suspended) return;
     clearTimeout(R.timer);
     if (R.ws) return;
     let ws;
     try { ws = new WebSocket(location.origin.replace(/^http/, 'ws') + '/api/relay?room=' + R.hex); } catch { this.retryRelay(); return; }
     ws.binaryType = 'arraybuffer';
     R.ws = ws;
-    R.heartbeat = false; R.slow = false;
-    const opening = setTimeout(() => { if (R.ws === ws) R.restart(); }, 12000);
+    R.heartbeat = false; R.slow = false; R.noDataSince = 0;
+    const opening = setTimeout(() => { if (R.ws === ws) R.restart('handshake-timeout'); }, 12000);
     const enc = new TextEncoder(), dec = new TextDecoder();
     const inChain = new Map(); // расшифровка асинхронная — держим порядок кусков от каждого участника
     const drop = (pid) => { const pp = R.pipes.get(pid); R.pipes.delete(pid); inChain.delete(pid); pp?.onclose?.(); };
     const open = (pid) => {
       const old = R.pipes.get(pid); if (old && old.link?.alive) return old;
       const live = [], bulk = [];
+      const queued = new Map();
       let sending = false;
-      async function drain() {
+      const drain = async () => {
         if (sending) return;
         sending = true;
         let burst = 0;
@@ -505,24 +672,37 @@ export class Hub {
             if (ws.bufferedAmount > CHUNK) { await new Promise(resolve => setTimeout(resolve, 8)); continue; }
             // Let the pen through when syncing images, but keep the document progressing.
             const interactive = live.length && (!bulk.length || burst < 8);
-            const d = (interactive ? live : bulk).shift();
+            const packet = (interactive ? live : bulk).shift();
+            if (packet.key) queued.delete(packet.key);
+            const d = packet.d;
             burst = interactive ? burst + 1 : 0;
             const body = typeof d === 'string' ? concat(Uint8Array.of(0), enc.encode(d)) : concat(Uint8Array.of(1), d instanceof Uint8Array ? d : new Uint8Array(d));
             const iv = crypto.getRandomValues(new Uint8Array(12));
             const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, R.key, body));
             const out = new Uint8Array(16 + ct.length);
             new DataView(out.buffer).setUint32(0, pid); out.set(iv, 4); out.set(ct, 16);
-            if (ws.readyState === 1 && R.pipes.get(pid) === pipe) ws.send(out);
+            if (ws.readyState === 1 && R.pipes.get(pid) === pipe) {
+              ws.send(out);
+              const ms = Math.round(performance.now()-packet.at);
+              if (ms > 40 || packet.ink) this.record('socket-send',pipe.link,{ms,ink:packet.ink,bytes:ws.bufferedAmount});
+            }
           }
-        } catch { if (ws.readyState === 1) ws.close(); }
+        } catch (e) {
+          this.record('encrypt-error',pipe.link,{type:e.name});
+          if (ws.readyState === 1) ws.close();
+        }
         finally { sending = false; }
-      }
+      };
       const pipe = {
-        send: (d) => {
+        send: (d,meta) => {
           // A finished letter is a small document update. Keep it alongside
           // the live pen instead of behind every chunk of an image upload.
           const smallEdit = d[0] === T_UPDATE && d.byteLength <= 4096;
-          (typeof d === 'string' || smallEdit ? live : bulk).push(d);
+          const key = ['cur','view','inkHead'].includes(meta?.t) && meta.t;
+          if (key && queued.has(key)) { queued.get(key).d=d; return; }
+          const packet={d,key,ink:meta?.ink,at:performance.now()};
+          if (key) queued.set(key,packet);
+          (typeof d === 'string' || smallEdit ? live : bulk).push(packet);
           void drain();
         },
         close: () => { if (R.pipes.get(pid) === pipe) R.pipes.delete(pid); },
@@ -537,6 +717,7 @@ export class Hub {
       if (R.ws !== ws) return;
       if (typeof e.data === 'string') {
         if (e.data === 'pong') {
+          if (R.waitingSince) this.record('server-reply',null,{ms:Date.now()-R.waitingSince});
           R.waitingSince = 0;
           if (R.slow) { R.slow = false; this.emitStatus(); }
           return;
@@ -553,39 +734,51 @@ export class Hub {
       }
       const u8 = new Uint8Array(e.data);
       if (u8.length < 17) return;
+      R.noDataSince = 0;
       const from = new DataView(u8.buffer).getUint32(0);
-      const source = R.pipes.get(from);
+      const source = R.pipes.get(from), received=performance.now();
+      if (!source) return; // a late packet from a connection which already left
       const prev = inChain.get(from) || Promise.resolve();
       const next = prev.then(async () => {
         const plain = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: u8.subarray(4, 16) }, R.key, u8.subarray(16)));
-        if (R.ws !== ws || ws.readyState !== 1 || (source && !R.pipes.has(from))) return;
+        if (R.ws !== ws || ws.readyState !== 1 || source!==R.pipes.get(from)) return;
         let pipe = R.pipes.get(from);
         if (!pipe || !pipe.link?.alive) pipe = open(from); // канал закрыли из-за тишины, а участник снова на связи
+        const ms=Math.round(performance.now()-received);
+        if (ms>30) this.record('decrypt-queue',pipe.link,{ms});
         pipe.onmessage?.(plain[0] === 0 ? dec.decode(plain.subarray(1)) : plain.slice(1));
-      }).catch(() => {}); // чужой ключ или испорченный кусок — молча пропускаем
+      }).catch(() => this.record('receive-error',source.link));
       inChain.set(from, next);
     };
     const disconnect = () => {
       clearTimeout(opening);
       if (R.ws !== ws) return;
       R.ws = null;
+      // Remember an interrupted lesson across failed connection attempts.
+      // Never keep a lone or hidden client in a tight retry loop.
+      if (R.pipes.size) R.interrupted = Date.now();
       for (const pid of [...R.pipes.keys()]) drop(pid);
       this.emitStatus();
       this.retryRelay();
     };
-    ws.onclose = disconnect;
+    ws.onclose = e => { if (R.ws === ws) this.record('socket-closed',null,{code:e.code}); disconnect(); };
     // A blackholed TCP connection can take much longer to emit close.
-    R.restart = () => {
+    R.restart = (reason = 'restart') => {
+      this.record(reason);
       disconnect();
       try { ws.close(); } catch {}
     };
     ws.onerror = () => {};
   }
   retryRelay() {
-    const R = this.relay; if (!R || this.stopped) return;
+    const R = this.relay; if (!R || this.stopped || this.suspended) return;
     clearTimeout(R.timer);
-    const ms = Math.min(15000, 250 * 2 ** Math.min(R.tries++, 6));
-    R.timer = setTimeout(() => this.connectRelay(), ms + Math.random() * 250);
+    const now = Date.now();
+    const lesson = now - (R.interrupted || 0) < 30000 && !document.hidden;
+    const fast = lesson && !R.tries && now - (R.lastFast || 0) > 5000;
+    if (fast) R.lastFast = now;
+    const ms = Math.min(lesson ? 1500 : 15000, 250 * 2 ** Math.min(R.tries++, 6));
+    R.timer = setTimeout(() => this.connectRelay(), fast ? Math.random()*100 : ms + Math.random()*250);
   }
   // Запасной путь знакомства: открытые Nostr-реле (их десятки по миру, блокировка одного не страшна)
   async startNostr(room) {
@@ -635,7 +828,7 @@ export class Hub {
     return pipe;
   }
   tryHost() {
-    if (this.stopped || [...this.links].some(l => l.kind === 'peer' && l.alive)) return;
+    if (this.stopped || this.suspended || [...this.links].some(l => l.kind === 'peer' && l.alive)) return;
     this.peer?.destroy();
     this.setPeer('connecting');
     let peer;

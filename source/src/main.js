@@ -749,6 +749,8 @@ function startBoard(room) {
   const undo = new Y.UndoManager([yItems], { trackedOrigins: new Set([LOCAL]), captureTimeout: 0 });
 
   const hub = new Hub(doc, me);
+  let receivedInk, connectionDetails;
+  document.addEventListener('visibilitychange',()=>hub.record(document.hidden?'hidden':'visible'));
   const idb = new IndexeddbPersistence('doska-' + room, doc);
   // Страховка от потери последних штрихов: если вкладку закрыли или обновили сразу после письма,
   // запись в IndexedDB может не успеть. Тогда изменения последних секунд сохраняются в localStorage и возвращаются при открытии.
@@ -1060,8 +1062,16 @@ function startBoard(room) {
   const STATS = { full: 0, fullMs: 0, append: 0 };
   function frame() {
     rafId = 0;
-    const fr0 = penRec ? performance.now() : 0;
-    try { frameBody(); } finally { if (penRec) { const t = performance.now(); penRec.frames.push([+fr0.toFixed(1), +(t - fr0).toFixed(2)]); } }
+    const fr0 = performance.now();
+    try { frameBody(); } finally {
+      const t=performance.now();
+      if (penRec) penRec.frames.push([+fr0.toFixed(1), +(t - fr0).toFixed(2)]);
+      if (t-fr0>50) hub.record('slow-frame',null,{ms:Math.round(t-fr0)});
+      if (receivedInk) {
+        hub.record('paint',receivedInk.link,{ink:receivedInk.ink,ms:Math.round(t-receivedInk.at)});
+        receivedInk=null;
+      }
+    }
   }
   function frameBody() {
     if (dirtyMain) { dirtyMain = false; pendingAppend = []; STATS.full++; const t0 = performance.now(); renderMain(); STATS.fullMs += performance.now() - t0; }
@@ -1157,6 +1167,7 @@ function startBoard(room) {
         if (rev !== l.rev) return;
         const start = o.from ?? l.next;
         if (!Number.isSafeInteger(start) || start < 0 || !insertInk(l.runs, start, o.pts)) return;
+        if (o.page===S.page && Number.isSafeInteger(o.ink)) receivedInk ||= {link,ink:o.ink,at:performance.now()};
         const end = start + o.pts.length / 3;
         l.at = Date.now();
         if (Number.isSafeInteger(o.from) && (l.runs[0].start !== 0 || l.runs.length > 1) && !l.repairTimer) {
@@ -2351,6 +2362,7 @@ function startBoard(room) {
   let lastInk = null;
   const REJOIN_MS = 35, REJOIN_PX = 4;
   function inkGesture(pt, e) {
+    hub.record('pen-down',null,{ink:hub.inkSeq+1});
     const kind = S.tool === 'hl' ? 'hl' : S.tool === 'dpen' ? 'dash' : 'pen';
     const real = e.pointerType === 'pen' || (e.pointerType === 'mouse' && e.pressure > 0 && e.pressure !== 0.5);
     const now0 = e.timeStamp || performance.now();
@@ -5855,14 +5867,21 @@ function startBoard(room) {
     const peer = st.peers[0];
     let cls = 'gray', text = 'Нет подключения';
     const age = Date.now() - (st.startedAt || Date.now());
-    if (st.delayed) { cls = 'yellow'; text = 'Задержка связи. Проверяем подключение…'; }
+    const names=st.peers.filter(p=>p.delayed).map(p=>p.name).join(', ');
+    if (st.delayed) { cls = 'yellow'; text = st.peers.some(p=>p.delayed && !p.checking) ? 'Задержка передачи · '+names : 'Проверяем связь · '+names; }
     else if (peer) { cls = 'green'; text = 'Подключено: ' + peer.name; }
     else if (!st.online) { cls = 'gray'; text = 'Офлайн'; }
     else if (st.peerState === 'waiting' || st.nostrOpen > 0 || st.relayOpen) { cls = 'yellow'; text = 'Ожидание подключения'; }
     else if (age < 15000) { cls = 'yellow'; text = 'Подключение…'; }
     else { cls = 'red'; text = 'Сервер недоступен'; }
-    statusBtn.className = 'status ' + cls; statusBtn.innerHTML = '';
-    statusBtn.append(el('span', { class: 'led' })); statusBtn.title = text; statusBtn.setAttribute('aria-label', text);
+    if (statusBtn.className !== 'status '+cls) {
+      statusBtn.className='status '+cls;
+      hub.record('indicator',null,{color:cls});
+    }
+    if (!statusBtn.firstChild) statusBtn.append(el('span',{class:'led'}));
+    statusBtn.title = text; statusBtn.setAttribute('aria-label', text);
+    if (connectionDetails?.isConnected) updateConnections(st);
+    else connectionDetails=null;
     followBtn.classList.toggle('on', !!S.follow);
     followBtn.setAttribute('aria-pressed', String(!!S.follow));
     followBtn.disabled = !peer; summonBtn.disabled = !peer;
@@ -5895,8 +5914,18 @@ function startBoard(room) {
     document.body.append(m);
     return { close, m };
   }
+  function updateConnections(st) {
+    connectionDetails.replaceChildren(...st.peers.map(p=>{
+      const via=p.primary==='relay'?'через сервер':'через WebRTC';
+      const state=p.checking?'проверяем связь':p.delayed?'задержка передачи':'на связи';
+      return el('div',{},p.name+' · '+state+' · '+via);
+    }));
+    if (!st.peers.length) connectionDetails.textContent='Ожидаем подключения собеседника';
+  }
   function showConnect() {
     const st = hub.status();
+    connectionDetails=el('div',{class:'small'});
+    updateConnections(st);
     const link = shareLink();
     const copy = (txt, msg) => navigator.clipboard.writeText(txt).then(() => toast(msg), () => uiDialog({ title: 'Скопируйте вручную', text: 'Браузер не разрешил автоматическое копирование. Выделите текст и нажмите Ctrl+C.', readonlyText: txt, ok: 'Закрыть', cancel: null }));
     const nameIn = el('input', { class: 'inp', value: prefs.name, maxlength: 30 });
@@ -5927,7 +5956,7 @@ function startBoard(room) {
       el('div', { class: 'row' },
         el('button', { class: 'btn primary', onclick: () => copy(room, 'Код скопирован') }, 'Копировать код'),
         link ? el('button', { class: 'btn', onclick: () => copy(link, 'Ссылка скопирована') }, 'Копировать ссылку') : null),
-      el('div', { class: 'small' }, st.peers.length ? `На связи: ${st.peers.map((p) => p.name).join(', ')}` : 'Собеседник пока не подключён'),
+      connectionDetails,
       // о серверах пишем, только когда со связью беда, и без технических названий
       (st.peerState === 'waiting' || st.peerState === 'connected' || st.nostrOpen > 0 || st.relayOpen || st.peers.length) ? null
         : el('div', { class: 'small muted' }, st.peerState === 'connecting' ? 'Подключаюсь к серверу…' : 'Нет связи с сервером. Проверьте интернет или подключитесь вручную, это описано ниже.'),
@@ -6076,7 +6105,13 @@ function startBoard(room) {
   }
   // доска в аккаунте: то, что рисовали на других устройствах, подтягивается, своё уходит на сервер
   let cloud = null;
-  const cloudOn = () => { if (SERVER && account() && !cloud) cloud = boardSync(room, doc, { skip: [idb] }); };
+  const cloudOn = () => {
+    if (!SERVER || !account() || cloud) return;
+    cloud = boardSync(room, doc, { skip: [idb], onState: (_,error) => {
+      if (error?.status === 413) toast('Доска слишком большая для сохранения в аккаунте. Начните новую доску.',7000);
+      if (error?.status === 401) toast('Для сохранения в аккаунте войдите снова. Занятие можно продолжить.',7000);
+    } });
+  };
   onAccount(() => { if (account()) cloudOn(); else if (cloud) { cloud.stop(); cloud = null; } });
   idb.whenSynced.then(async () => { await applyTemplate(); tplLoading = false; start(); cloudOn(); });
   setTimeout(() => { if (!tplLoading) start(); }, 3000); // если IndexedDB недоступна — всё равно запускаемся

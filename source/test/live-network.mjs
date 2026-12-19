@@ -1,70 +1,8 @@
 // Run after node build.mjs in source/. Use the actual build, isolated from user data.
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
-import { once } from 'node:events';
-import { createRequire } from 'node:module';
-import { fileURLToPath } from 'node:url';
-
-const sleep = ms => new Promise(ok => setTimeout(ok, ms));
-const children = [], profiles = [], sockets = [], errors = [];
-const staticDir = fileURLToPath(new URL('../dist/lodl/',import.meta.url));
-await fs.access(path.join(staticDir,'index.html'));
-const root = await fs.mkdtemp(path.join(os.tmpdir(),'lodl-live-test-'));
-Object.assign(process.env,{DATA_DIR:root,STATIC_DIR:staticDir,SITE_URL:'http://127.0.0.1',
-  SMTP_HOST:'',SMTP_USER:'',SHOP_ID:'',SECRET_KEY:''});
-const {server,db} = createRequire(import.meta.url)('../../server/index.js');
-server.listen(0, '127.0.0.1');
-await once(server, 'listening');
-const room = 'abcd-efgh-jkmn';
-const url = 'http://127.0.0.1:' + server.address().port + '/?nopeer#r=' + room;
-async function until(fn, label, timeout = 10000) {
-  const started = Date.now();
-  do { if (await fn()) return Date.now() - started; await sleep(20); } while (Date.now() - started < timeout);
-  throw Error('Timed out: ' + label + ' ' + errors.join('; '));
-}
-async function browser() {
-  const profile = await fs.mkdtemp(path.join(os.tmpdir(), 'lodl-ink-'));
-  profiles.push(profile);
-  const executable = process.env.CHROME_PATH || (process.platform === 'win32' ? 'C:/Program Files/Google/Chrome/Application/chrome.exe' : 'chromium');
-  const proc = spawn(executable, ['--headless=new','--remote-debugging-port=0','--no-first-run','--allow-loopback-in-peer-connection','--disable-features=WebRtcHideLocalIpsWithMdns','--disable-background-networking','--disable-extensions','--disable-renderer-backgrounding','--disable-background-timer-throttling','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost','--user-data-dir='+profile,'about:blank'], {windowsHide:true,stdio:'ignore'});
-  children.push(proc);
-  let port;
-  await until(async () => { try { port = (await fs.readFile(path.join(profile,'DevToolsActivePort'),'utf8')).split('\n')[0].trim(); return !!port; } catch { return false; } }, 'Chrome start');
-  const targets = await (await fetch('http://127.0.0.1:'+port+'/json/list')).json();
-  const ws = new WebSocket(targets.find(t=>t.type==='page').webSocketDebuggerUrl);
-  sockets.push(ws); await once(ws,'open');
-  const pending = new Map(); let seq = 0;
-  ws.onmessage = ({ data }) => {
-    const m=JSON.parse(data);
-    if(m.method==='Runtime.exceptionThrown') errors.push(m.params.exceptionDetails.exception?.description || m.params.exceptionDetails.text);
-    if(!m.id) return;
-    const p=pending.get(m.id); pending.delete(m.id);
-    if(m.error) p.reject(Error(m.error.message)); else p.resolve(m.result);
-  };
-  const send = (method,params={}) => new Promise((resolve,reject) => {const id=++seq; pending.set(id,{resolve,reject});ws.send(JSON.stringify({id,method,params}));});
-  const ev = async expression => {
-    const r=await send('Runtime.evaluate',{expression,returnByValue:true,awaitPromise:true});
-    if(r.exceptionDetails) throw Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text);
-    return r.result.value;
-  };
-  await send('Runtime.enable'); await send('Page.enable');
-  await send('Emulation.setDeviceMetricsOverride',{width:1000,height:720,deviceScaleFactor:1,mobile:false});
-  // Direct RTC uses host candidates only. No public signalling or VPN is needed for this regression.
-  await send('Page.addScriptToEvaluateOnNewDocument',{source:"window.RTCPeerConnection=class extends RTCPeerConnection {constructor(){super({iceServers:[]})}};"});
-  await send('Page.navigate',{url});
-  await until(()=>ev('!!window.__doska && !!document.querySelector(".page.on")'),'board ready');
-  await ev("window.d=__doska;window.banners=[];new MutationObserver(mm=>{for(const m of mm) for(const n of m.addedNodes) if(n.nodeType===1 && n.closest('.toasts')) banners.push(n.textContent)}).observe(document.body,{subtree:true,childList:true});");
-  const mouse = (type,x,y,buttons=1,modifiers=0) => send('Input.dispatchMouseEvent',{type, x,y,buttons,modifiers,button:type==='mouseMoved'?'none':'left',clickCount:type==='mouseMoved'?0:1});
-  const pen = (type,x,y) => send('Input.dispatchMouseEvent',{
-    type, x, y, pointerType:'pen', button:'left', buttons:type === 'mouseReleased' ? 0 : 1,
-    force:type === 'mouseReleased' ? 0 : 0.6
-  });
-  const pixel = (x,y) => ev("(()=>{const c=document.querySelector('#cv-over'),cx=c.getContext('2d'),a=cx.getImageData("+x+","+y+",1,1).data;return a[3] > 30})()");
-  return {ev,mouse,pen,pixel,send};
-}
+import { browser, until, sleep, errors, room, url, profiles, shutdown } from './network-harness.mjs';
 try {
   const [a,b]=await Promise.all([browser(),browser()]);
   const offer=await a.ev('window.mc=new __MC(d.hub); mc.createOffer()');
@@ -591,11 +529,7 @@ try {
   assert.deepEqual(errors,[]);
   console.log({directMs,relayMs,recoveryMs,committed:34,bulkBytes:3000000,chromeErrors:errors.length});
 } finally {
-  for(const ws of sockets)ws.close();
-  for(const p of children)p.kill();
-  server.closeAllConnections();server.close();db.close();
-  profiles.push(root);
-  for(const d of profiles) await fs.rm(d,{recursive:true,force:true,maxRetries:4,retryDelay:200}).catch(()=>{});
+  await shutdown();
 }
 
 async function checkIdle(a,b) {
@@ -613,15 +547,16 @@ async function checkIdle(a,b) {
   assert.ok(await green(),'hidden peer replies without its own heartbeat timer');
   assert.ok(await a.ev('Date.now()-route().lastRx<4000'));
   await b.ev("delete document.hidden;document.dispatchEvent(new Event('visibilitychange'))");
-  // Keep the server pongs alive but interrupt both encrypted directions for
-  // longer than the old 20s timeout. Do not write, click or wake either tab.
+  // Keep the server pongs alive but block both encrypted directions, including
+  // on replacement sockets. No click or tab wake should be needed to recover.
   await both(`{
-    const ws=d.hub.relay.ws, send=ws.send.bind(ws);
-    ws.send=data=>{if(typeof data==='string')send(data)};
-    window.restoreIdle=()=>{ws.send=send;return d.hub.relay.ws===ws};
+    const ws=d.hub.relay.ws, send=WebSocket.prototype.send;
+    WebSocket.prototype.send=function(data){if(typeof data==='string')send.call(this,data)};
+    window.restoreIdle=()=>{WebSocket.prototype.send=send;return d.hub.relay.ws!==ws};
   }`);
+  await until(async()=> (await both("d.hub.status().delayed && !!document.querySelector('.status.yellow')")).every(Boolean),'idle warning',3100);
   await sleep(23000);
-  assert.deepEqual(await both("d.hub.status().delayed && !!document.querySelector('.status.yellow')"),[true,true]);
+  assert.deepEqual(await both("!!document.querySelector('.status.yellow')"),[true,true]);
   assert.deepEqual(await both('restoreIdle()'),[true,true]);
   const idleRecoveryMs=await until(green,'both peers recover while idle',4500);
   console.log({helloMs,idleRecoveryMs});

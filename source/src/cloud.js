@@ -34,37 +34,57 @@ export const pushBoard = (r, reopen = false) => api('PUT', '/kv/boards/' + r.roo
 // Дальше изменения уходят пачками раз в несколько секунд и при закрытии вкладки.
 export function boardSync(room, doc, { skip = [], onState } = {}) {
   const CLOUD = 'cloud';
-  let pending = [], timer = 0, alive = true, busy = false, ready = false, failed = 0;
+  let pending = [], timer = 0, alive = true, busy = false, ready = false, failed = 0, lastSave = 0;
   const flush = async (keepalive = false) => {
     clearTimeout(timer); timer = 0;
     if (!ready || busy || !pending.length) return;
     const u = pending.length === 1 ? pending[0] : Y.mergeUpdates(pending); const sent = pending; pending = [];
-    if (keepalive && u.length > 60000) { pending = sent; return; } // закрытие вкладки: большое не успеет, его допишет следующий раз
+    if (keepalive && u.length > 60000) { pending = sent; schedule(); return; }
     busy = true;
+    lastSave = Date.now();
     try { await api('POST', '/board/' + room, u, { keepalive }); failed = 0; onState?.('ok'); }
-    catch (e) { pending = sent.concat(pending); failed++; onState?.('error', e); if (e.status !== 413 && e.status !== 401) schedule(Math.min(60000, 3000 * 2 ** failed)); }
-    finally { busy = false; if (pending.length && !timer) schedule(); }
+    catch (e) {
+      pending = sent.concat(pending); failed++;
+      if (e.status === 413 || e.status === 401) {
+        // The same rejected upload can consume the whole uplink. Local
+        // persistence continues and the next boardSync computes a fresh diff.
+        ready = false;
+        doc.off('update', onUpd);
+      } else schedule(Math.min(60000, 3000 * 2 ** failed));
+      if (alive) onState?.('error', e);
+    } finally { busy = false; if (ready && pending.length && !timer) schedule(); }
   };
-  const schedule = (ms = 2500) => { if (!timer && alive) timer = setTimeout(() => flush(), ms); };
-  const onUpd = (u, origin) => { if (origin === CLOUD || skip.includes(origin)) return; pending.push(u); schedule(); };
+  // 600 saves/hour per account. Keep the first save quick, coalesce continuous
+  // writing, and still flush immediately when leaving. Live ink bypasses this.
+  const schedule = (ms = 2500) => {
+    if (!timer && alive) timer = setTimeout(() => flush(), Math.max(ms, 7000-Math.max(0,Date.now()-lastSave)));
+  };
+  const onUpd = (u, origin) => {
+    if (!ready || origin === CLOUD || skip.includes(origin)) return;
+    pending.push(u);
+    if (!busy) schedule();
+  };
   doc.on('update', onUpd);
   const start = async () => {
+    if (!alive) return;
     try {
       const r = await api('GET', '/board/' + room, null, { raw: true });
       const buf = new Uint8Array(await r.arrayBuffer());
+      if (!alive) return;
       if (buf.length) Y.applyUpdate(doc, buf, CLOUD);
       // своё, чего нет на сервере
       const diff = Y.encodeStateAsUpdate(doc, buf.length ? Y.encodeStateVectorFromUpdate(buf) : undefined);
       ready = true; pending = []; // всё, что успело накопиться, уже входит в diff
       if (diff.length > 2) { pending.push(diff); await flush(); }
-      onState?.('ok');
-    } catch (e) { onState?.('error', e); if (alive && e.status !== 401) setTimeout(start, 15000); }
+      else onState?.('ok');
+    } catch (e) { if (alive) { onState?.('error', e); if (e.status !== 401) setTimeout(start, 15000); } }
   };
   const bye = () => flush(true);
+  const visibility = () => { if (document.visibilityState === 'hidden') bye(); };
   addEventListener('pagehide', bye);
-  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') flush(true); });
+  document.addEventListener('visibilitychange', visibility);
   start();
-  return { flush, stop() { alive = false; flush(true); doc.off('update', onUpd); removeEventListener('pagehide', bye); }, pending: () => pending.length };
+  return { flush, stop() { alive = false; flush(true); doc.off('update', onUpd); removeEventListener('pagehide', bye); document.removeEventListener('visibilitychange',visibility); }, pending: () => pending.length };
 }
 
 // ---------- облако Материалов и шаблонов ----------
