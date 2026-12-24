@@ -2,11 +2,14 @@
 'use strict';
 const env = process.env;
 let transport = null;
-function tr() {
-  if (transport || !env.SMTP_HOST) return transport;
+function tr(login = false) {
+  if (!env.SMTP_HOST || (!login && transport)) return transport;
   const nodemailer = require('nodemailer');
   const port = +env.SMTP_PORT || 465;
-  transport = nodemailer.createTransport({ host: env.SMTP_HOST, port, secure: port === 465, auth: env.SMTP_USER ? { user: env.SMTP_USER, pass: env.SMTP_PASS } : undefined, pool: true, maxConnections: 3 });
+  const options = { host: env.SMTP_HOST, port, secure: port === 465, auth: env.SMTP_USER ? { user: env.SMTP_USER, pass: env.SMTP_PASS } : undefined };
+  // Login codes should not queue behind notifications or reuse idle sockets.
+  if (login) return nodemailer.createTransport({...options,connectionTimeout:4000,greetingTimeout:4000,socketTimeout:6000,dnsTimeout:3500});
+  transport = nodemailer.createTransport({ ...options, pool: true, maxConnections: 3 });
   return transport;
 }
 const ready = () => !!env.SMTP_HOST;
@@ -66,11 +69,18 @@ const textOf = (m) => [m.title, '', ...m.blocks.map((b) => b.code || b.text || b
 
 async function send(to, kind, data) {
   const m = T[kind](data);
-  const t = tr();
+  const t = tr(kind === 'code');
   if (!t) throw new Error('Почта не настроена');
   const from = env.MAIL_FROM || (env.SMTP_USER ? `Lodl <${env.SMTP_USER}>` : '');
   if (!from) throw new Error('Адрес отправителя не настроен');
-  const result = await t.sendMail({ from, to, ...(data.replyTo ? { replyTo: data.replyTo } : {}), subject: m.subject, text: textOf(m), html: layout({ site: data.site, ...m }) });
+  const message = { from, to, ...(data.replyTo ? { replyTo: data.replyTo } : {}), subject: m.subject, text: textOf(m), html: layout({ site: data.site, ...m }) };
+  if (kind === 'code') {
+    // Transactional mail has no remote images or links.
+    const title='Код для входа в Lodl';
+    message.html = '<div lang="ru" style="font:16px/1.5 Arial,sans-serif;color:#15171a"><b>Lodl</b><p>'+title+'</p><strong style="font-size:30px;letter-spacing:5px">'+esc(data.code)+'</strong><p>Код действует 10 минут. Никому его не сообщайте.</p><p>Если вы не запрашивали код, просто удалите письмо.</p></div>';
+    message.text = title+' — '+data.code+'\nКод действует 10 минут. Никому его не сообщайте.\nЕсли вы не запрашивали код, просто удалите письмо.';
+  }
+  const result = await t.sendMail(message);
   if (!result.accepted?.some((address) => address.toLowerCase() === to.toLowerCase())) throw new Error('Почтовый сервер не принял адрес получателя');
 }
 module.exports = { send, ready, preview: (kind, data) => layout({ site: data.site, ...T[kind](data) }) };

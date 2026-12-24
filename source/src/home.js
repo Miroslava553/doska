@@ -32,7 +32,7 @@ export function mountHome({ home, card, hint, legal, nameIn, tplBtn, search, fol
           <path d="M10 6Q26 16 42 27L29 29 38 43 31 47 22 32 15 42Q12 22 10 6Z"/>
           <path class="fine" d="M9 5 40 27M14 41 22 31 30 47"/>
         </g>
-        <g transform="translate(100 16)" stroke="#2449f6">
+        <g transform="translate(100 16)">
           <path d="M6 46 10 32Q24 19 36 6Q40 1 43 5L48 10Q51 13 47 17L20 43Z"/>
           <path d="M10 32 20 43M33 10 44 20M7 45 12 44 8 40Z"/>
           <path class="fine" d="M12 35 36 12M18 40 41 18M39 6 36 10M41 6 37 12M44 8 39 14M46 11 42 16M46 14 44 17M6 48 10 31 34 8"/>

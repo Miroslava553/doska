@@ -214,45 +214,6 @@ async function renewTick() {
   q('DELETE FROM sessions WHERE seen < ?').run(now() - 180 * DAY);
 }
 
-// ---------- вход ----------
-async function sendCode(email, ip) {
-  const c = q('SELECT * FROM codes WHERE email = ?').get(email);
-  const today = new Date().toISOString().slice(0, 10);
-  if (c && c.hash && now() - c.sent < 55e3) return { error: 'Код уже отправлен. Новый можно запросить через минуту.', wait: Math.ceil((60e3 - (now() - c.sent)) / 1000) };
-  const n = c && c.day === today ? c.n : 0;
-  if (n >= 10) return { error: 'Сегодня отправлено слишком много кодов на эту почту. Попробуйте завтра.' };
-  if (!limit('code-ip:' + ip, 20, 3600e3)) return { error: 'Слишком много попыток. Попробуйте через час.' };
-  const code = String(crypto.randomInt(100000, 1000000));
-  const hash = sha(email + ':' + code);
-  q('INSERT OR REPLACE INTO codes (email, hash, exp, tries, sent, day, n) VALUES (?,?,?,?,?,?,?)').run(email, hash, now() + 10 * MIN, 0, now(), today, n + 1);
-  try {
-    await mail.send(email, 'code', { code, site: SITE });
-  } catch (e) {
-    // Не блокируем повторную попытку и сохраняем старый код, если отправка нового не удалась.
-    if (q('SELECT hash FROM codes WHERE email = ?').get(email)?.hash === hash) {
-      if (c) q('INSERT OR REPLACE INTO codes (email, hash, exp, tries, sent, day, n) VALUES (?,?,?,?,?,?,?)').run(c.email, c.hash, c.exp, c.tries, c.sent, c.day, c.n);
-      else q('DELETE FROM codes WHERE email = ?').run(email);
-    }
-    log('mail code', email, e.message);
-    throw fail(503, 'Не удалось отправить код. Попробуйте ещё раз позже.');
-  }
-  return { ok: true };
-}
-function checkCode(email, code) {
-  const c = q('SELECT * FROM codes WHERE email = ?').get(email);
-  if (!c || !c.hash) return { error: 'Код устарел. Отправьте новый.', expired: true };
-  if (c.exp < now()) return { error: 'Код устарел. Отправьте новый.', expired: true };
-  if (c.tries >= 5) return { error: 'Код введён неверно 5 раз. Отправьте новый код.', expired: true };
-  if (sha(email + ':' + String(code).replace(/\D/g, '')) !== c.hash) { q('UPDATE codes SET tries = tries + 1 WHERE email = ?').run(email); return { error: 'Неверный код', left: 4 - c.tries }; }
-  q('UPDATE codes SET hash = NULL WHERE email = ?').run(email);
-  let u = q('SELECT id FROM users WHERE email = ?').get(email);
-  if (!u) { q('INSERT INTO users (email, created) VALUES (?, ?)').run(email, now()); u = q('SELECT id FROM users WHERE email = ?').get(email); }
-  const token = rnd();
-  q('UPDATE users SET seen = ? WHERE id = ?').run(now(), u.id);
-  q('INSERT INTO sessions (hash, user, created, seen) VALUES (?,?,?,?)').run(sha(token), u.id, now(), now());
-  return { ok: true, token, user: u.id };
-}
-
 // ---------- ограничение частоты ----------
 const buckets = new Map();
 function limit(key, n, ms) {
@@ -290,22 +251,22 @@ function readBody(req, max) {
 const json = async (req, max = 1e6) => { const b = await readBody(req, max); try { return b.length ? JSON.parse(b.toString('utf8')) : {}; } catch { throw Object.assign(new Error('Неверный запрос'), { status: 400 }); } };
 const fail = (status, msg) => Object.assign(new Error(msg), { status });
 
+const login = require('./login')({q,tx,sha,rnd,now,MIN,limit,okEmail,fail,log,SITE});
 const routes = [];
 const route = (method, re, f, opts = {}) => routes.push({ method, re, f, ...opts });
 
 route('GET', /^\/api\/config$/, () => ({ autopay: AUTOPAY, prices: PRICE, pay: !!(SHOP && KEY) }), { anon: true });
 route('GET', /^\/api\/me$/, ({ user }) => (user ? meJson(user) : { anon: true }), { anon: true });
 route('POST', /^\/api\/login\/start$/, async ({ req, ip }) => {
-  const { email } = await json(req); const e = String(email || '').trim().toLowerCase();
-  if (!okEmail(e)) throw fail(400, 'Проверьте адрес почты');
-  const r = await sendCode(e, ip); if (r.error) throw Object.assign(fail(429, r.error), { extra: { wait: r.wait } }); return r;
+  return login.start(login.address(await json(req,2048)),ip);
 }, { anon: true });
 route('POST', /^\/api\/login\/verify$/, async ({ req, res, ip }) => {
-  if (!limit('verify-ip:' + ip, 60, 3600e3)) throw fail(429, 'Слишком много попыток. Попробуйте через час.');
-  const { email, code } = await json(req); const e = String(email || '').trim().toLowerCase();
-  if (!okEmail(e)) throw fail(400, 'Проверьте адрес почты');
-  const r = checkCode(e, code); if (r.error) throw Object.assign(fail(400, r.error), { extra: { expired: !!r.expired, left: r.left } });
-  setCookie(res, r.token, 180 * 86400); return meJson(r.user);
+  if (!limit('verify-ip:' + ip, 60, 3600e3)) throw fail(429,'Слишком много попыток. Попробуйте через час.');
+  const body=await json(req,2048);
+  const r=login.verify(login.address(body),body.code);
+  if (r.error) throw Object.assign(fail(400,r.error),{extra:{expired:!!r.expired,left:r.left}});
+  if (r.token) setCookie(res,r.token,180 * 86400);
+  return meJson(r.user);
 }, { anon: true });
 route('POST', /^\/api\/logout$/, ({ req, res }) => {
   const m = /(?:^|;\s*)lodl_s=([A-Za-z0-9_-]+)/.exec(req.headers.cookie || ''); if (m) q('DELETE FROM sessions WHERE hash = ?').run(sha(m[1]));
@@ -317,6 +278,7 @@ route('POST', /^\/api\/account\/delete$/, ({ user, res }) => {
   fs.rm(path.join(DATA, 'blobs', String(user)), { recursive: true, force: true }, () => {});
   q('UPDATE gifts SET user = NULL WHERE user = ?').run(user);
   q('UPDATE payments SET user = NULL WHERE user = ?').run(user); // оплаты остаются для налоговой отчётности, но больше ни к кому не привязаны // отметка о подарке остаётся без связи с аккаунтом: номер аккаунта может достаться другому
+  q('DELETE FROM codes WHERE email=(SELECT email FROM users WHERE id=?)').run(user);
   q('DELETE FROM users WHERE id = ?').run(user); // подписка, сессии и облако удаляются вместе с ним
   setCookie(res, '', 0); log('account deleted', user, s && proActive(s) ? '(с действующим Про)' : ''); return { ok: true };
 });

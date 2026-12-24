@@ -85,6 +85,8 @@ export function centerPath(pts, raw = false, p = new Path2D()) {
 // Единая отрисовка «чернил» (перо, маркер, пунктир) — для готовых, живых и чужих штрихов
 // Линия одной толщины (ручка без нажима, маркер) рисуется прямо по точкам круглой кистью: точно там, где вёл,
 // без «срезанного» начала и ломаных маленьких кругов (обводка с нажимом пропускает первые size единиц и редит точки).
+// Одинаковая прозрачность у живого штриха, готовой линии и её частей после ластика.
+export const MARKER_ALPHA = 0.56;
 export const inkUniform = (it) => it.kind === 'hl' || (it.kind !== 'dash' && it.thin === 0);
 function strokeCenter(ctx, it, path) {
   ctx.strokeStyle = it.color; ctx.lineWidth = it.size; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
@@ -919,7 +921,7 @@ export function drawItem(ctx, it, ov, scale, pieces, opt) {
   if (rotOf(it)) { const [rcx, rcy] = rotCenter(it); ctx.translate(rcx, rcy); ctx.rotate(rotOf(it) * Math.PI / 180); ctx.translate(-rcx, -rcy); }
   switch (it.type) {
     case 'stroke': {
-      if (it.kind === 'hl' && !(opt && opt.noAlpha)) { ctx.globalAlpha = 0.38; }
+      if (it.kind === 'hl' && !(opt && opt.noAlpha)) { ctx.globalAlpha *= MARKER_ALPHA; }
       if (it.kind === 'dash') { for (const p of pieces || [decodePts(it)]) paintInk(ctx, pieces && p[0] && p[0][3] != null ? { ...it, doff: p[0][3] } : it, p); break; }
       if (inkUniform(it)) { if (pieces) for (const p of pieces) strokeCenter(ctx, it, it.v === 2 ? curvePath(p) : centerPath(p)); else strokeCenter(ctx, it, strokePath(it)); }
       else if (pieces) for (const p of pieces) ctx.fill(outlinePath(p, strokeOptions(it, true)));
@@ -1134,7 +1136,7 @@ function drawCut(ctx, it, ov, scale, cuts) {
 const cutCache = new WeakMap(), cutUse = new Map(); let cutPx = 0;
 function blitCut(ctx, it, cv, w, h, x0, y0) {
   ctx.save(); ctx.setTransform(1, 0, 0, 1, 0, 0);
-  if (it.type === 'stroke' && it.kind === 'hl') ctx.globalAlpha *= 0.38;
+  if (it.type === 'stroke' && it.kind === 'hl') ctx.globalAlpha *= MARKER_ALPHA;
   ctx.drawImage(cv, 0, 0, w, h, x0, y0, w, h);
   ctx.restore();
 }

@@ -1,5 +1,5 @@
 // Аккаунт и тариф «Про».
-// Вход — по почте и коду, без пароля. Регистрация не обязательна: без входа доска работает как раньше.
+// Вход — по почте, без пароля. Регистрация не обязательна: без входа доска работает как раньше.
 // Пока нет сервера, в тестовой сборке (ACCOUNTS) письмо и оплата — понарошку, всё хранится в этом браузере.
 // В сборке для сайта ACCOUNTS = false: входа и подписки нет, все возможности открыты бесплатно.
 import { ICONS } from './icons.js';
@@ -46,9 +46,10 @@ const reduced = () => window.matchMedia?.('(prefers-reduced-motion: reduce)').ma
 const listeners = new Set();
 export const onAccount = (f) => { listeners.add(f); return () => listeners.delete(f); };
 const emit = () => { for (const f of [...listeners]) { try { f(); } catch (e) { console.error(e); } } };
-window.addEventListener('storage', (e) => { if (e.key === 'doska:account') emit(); }); // вошли или оформили Про в другой вкладке
+let generation=0;
+window.addEventListener('storage', (e) => { if (e.key === 'doska:account') { generation++; emit(); } });
 export function account() { return ACCOUNTS ? LS.get('account', null) : null; }
-function saveAccount(a) { LS.set('account', a); emit(); trialTimer(); }
+function saveAccount(a) { generation++; LS.set('account', a); emit(); trialTimer(); }
 // Подарок кончается в точное время: в эту минуту окно и кнопки сами переключаются на бесплатный тариф
 let trialT = 0;
 function trialTimer() {
@@ -66,7 +67,13 @@ const fromServer = (me) => (!me || me.anon ? null : {
 const sameJson = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 export async function refreshAccount() {
   if (!SERVER) return account();
-  try { const a = fromServer(await api('GET', '/me')); if (!sameJson(a, account())) saveAccount(a); return a; } catch { return account(); }
+  const request=++generation;
+  try {
+    const a=fromServer(await api('GET','/me'));
+    if(request!==generation)return account();
+    if(!sameJson(a,account()))saveAccount(a);
+    return a;
+  } catch { return account(); }
 }
 if (SERVER) {
   refreshAccount();
@@ -149,45 +156,64 @@ export function openLogin({ reason = '', then = null } = {}) {
   const FIX_DOMAIN = { 'gmial.com': 'gmail.com', 'gmai.com': 'gmail.com', 'gamil.com': 'gmail.com', 'gnail.com': 'gmail.com', 'gmail.co': 'gmail.com', 'gmail.ru': 'gmail.com', 'gmal.com': 'gmail.com',
     'yandex.r': 'yandex.ru', 'yandx.ru': 'yandex.ru', 'yadex.ru': 'yandex.ru', 'yandex.com.ru': 'yandex.ru', 'ya.r': 'ya.ru', 'mail.r': 'mail.ru', 'mai.ru': 'mail.ru', 'mail.ry': 'mail.ru', 'maill.ru': 'mail.ru', 'mial.ru': 'mail.ru',
     'inbox.r': 'inbox.ru', 'bk.r': 'bk.ru', 'list.r': 'list.ru', 'rambler.r': 'rambler.ru', 'icloud.co': 'icloud.com', 'outlok.com': 'outlook.com' };
+  // Запрос мог дойти, даже если на обратном пути пропал ответ.
+  const lostReply=e=>[0,502,504].includes(e.status) && navigator.onLine!==false;
   const askEmail = (value = '') => {
-    // поле в форме и с name="email": так браузер узнаёт поле почты и правильно подставляет сохранённый адрес
-    const inp = el('input', { class: 'am-inp', type: 'email', name: 'email', id: 'doska-email', inputmode: 'email', autocomplete: 'email', autocapitalize: 'off', autocorrect: 'off', placeholder: 'Почта', spellcheck: 'false' });
-    inp.value = value;
-    const err = el('div', { class: 'am-err' });
-    const hintFix = el('button', { type: 'button', class: 'am-fix', hidden: true });
-    const checkTypo = () => {
-      const v = inp.value.trim().toLowerCase(), at = v.lastIndexOf('@'), dom = at > 0 ? v.slice(at + 1) : '';
-      const fix = FIX_DOMAIN[dom];
-      hintFix.hidden = !fix;
-      if (fix) { const good = v.slice(0, at + 1) + fix; hintFix.textContent = `Возможно, вы имели в виду ${good}?`; hintFix.onclick = () => { inp.value = good; hintFix.hidden = true; inp.focus(); }; }
+    const input={type:'email',name:'email',id:'doska-email',inputmode:'email',autocomplete:'email',placeholder:'Почта',maxlength:120};
+    const inp=el('input',{class:'am-inp',...input,'aria-label':'Электронная почта',autocapitalize:'off',autocorrect:'off',spellcheck:'false'});
+    inp.value=value;
+    const err=el('div',{class:'am-err',role:'alert'});
+    const hintFix=el('button',{type:'button',class:'am-fix',hidden:true});
+    const checkTypo=()=>{
+      err.textContent='';
+      const v=inp.value.trim().toLowerCase(), at=v.lastIndexOf('@'), dom=v.slice(at+1);
+      const fix=at>0 && Object.hasOwn(FIX_DOMAIN,dom) && FIX_DOMAIN[dom];
+      hintFix.hidden=!fix;
+      if(fix){
+        const good=v.slice(0,at+1)+fix;
+        hintFix.textContent='Возможно, вы имели в виду '+good+'?';
+        hintFix.onclick=()=>{inp.value=good;hintFix.hidden=true;inp.focus()};
+      }
     };
-    const go = () => {
-      const v = inp.value.trim().toLowerCase();
-      if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(v)) { err.textContent = 'Проверьте адрес почты'; card.classList.remove('shake'); void card.offsetWidth; card.classList.add('shake'); inp.focus(); return; }
-      if (!SERVER) { askCode(v); return; }
-      if (sendBtn.disabled) return;
-      sendBtn.disabled = true; sendBtn.classList.add('loading');
-      api('POST', '/login/start', { email: v })
-        .then(() => askCode(v))
-        .catch((e) => { if (e.status === 429 && e.data.wait) askCode(v, e.data.wait); else { err.textContent = e.message; sendBtn.disabled = false; sendBtn.classList.remove('loading'); } });
-    };
-    const sendBtn = el('button', { type: 'submit', class: 'am-btn primary' }, 'Получить код');
-    const form = el('form', { class: 'am-form', autocomplete: 'on', novalidate: true },
-      inp, hintFix, err, sendBtn);
-    form.addEventListener('submit', (e) => { e.preventDefault(); go(); });
-    for (const ev of ['input', 'change']) inp.addEventListener(ev, () => { err.textContent = ''; checkTypo(); });
-    shell(
-      brandMark('lg'),
-      el('h2', { class: 'am-h' }, 'Вход в Lodl'),
-      el('p', { class: 'am-sub' }, reason || 'Ваши доски сохранятся в аккаунте и будут открываться на любом устройстве.'),
+    const sendBtn=el('button',{type:'submit',class:'am-btn primary'},'Получить код');
+    const form=el('form',{class:'am-form',autocomplete:'on',novalidate:true},inp,hintFix,err,sendBtn);
+    form.addEventListener('submit',async e=>{
+      e.preventDefault();
+      if(sendBtn.disabled)return;
+      const v=inp.value.trim().toLowerCase();
+      if(!/^[^\s@,;<>:"\\()]+@[^\s@,;<>:"\\()]+\.[^\s@,;<>:"\\()]{2,}$/.test(v)){
+        err.textContent='Проверьте адрес почты';
+        inp.focus();return;
+      }
+      if(!SERVER)return askCode(v);
+      sendBtn.disabled=inp.readOnly=true;
+      hintFix.hidden=true;err.textContent='';
+      sendBtn.classList.add('loading');
+      const label=sendBtn.textContent;
+      sendBtn.textContent='Отправляем…';
+      try{
+        const r=await api('POST','/login/start',{email:v});
+        if(form.isConnected)askCode(v,r.wait,r.uncertain?'unknown':'');
+      }catch(e){
+        if(!form.isConnected)return;
+        if(lostReply(e))return askCode(v,60,'unknown');
+        if(e.status===429 && e.data.wait)return askCode(v,e.data.wait,'previous');
+        err.textContent=e.message;sendBtn.disabled=inp.readOnly=false;
+        sendBtn.classList.remove('loading');
+        sendBtn.textContent=label;
+      }
+    });
+    inp.addEventListener('input',checkTypo);inp.addEventListener('change',checkTypo);
+    shell(brandMark('lg'),el('h2',{class:'am-h'},'Вход в Lodl'),
+      el('p',{class:'am-sub'},reason||'Впервые в Lodl? Создадим аккаунт после подтверждения кода.'),
       form,
-      el('p', { class: 'am-fine' }, 'Нажимая «Получить код», вы соглашаетесь на ', el('a', { href: 'privacy.html', target: '_blank', rel: 'noopener' }, 'обработку адреса почты'), '.'));
-    setTimeout(() => inp.focus(), 60);
+      el('p',{class:'am-fine'},'Продолжая, вы соглашаетесь на ',el('a',{href:'privacy.html',target:'_blank',rel:'noopener'},'обработку адреса почты'),'.'));
+    setTimeout(()=>inp.focus(),60);
   };
 
-  const askCode = (email, waitSec = 59) => {
+  const askCode = (email, waitSec = 60, state = '') => {
     const code = SERVER ? '' : String(Math.floor(100000 + Math.random() * 900000));
-    const boxes = Array.from({ length: 6 }, (_, i) => el('input', { class: 'am-digit', inputmode: 'numeric', maxlength: 1, autocomplete: i ? 'off' : 'one-time-code', 'aria-label': 'Цифра ' + (i + 1) }));
+    const boxes = Array.from({ length: 6 }, (_, i) => el('input', { class: 'am-digit', inputmode: 'numeric', maxlength: i ? 1 : 6, type: 'text', autocomplete: i ? 'off' : 'one-time-code', 'aria-label': 'Цифра ' + (i + 1) }));
     const err = el('div', { class: 'am-err' });
     const value = () => boxes.map((b) => b.value).join('');
     let tries = 0;
@@ -196,12 +222,18 @@ export function openLogin({ reason = '', then = null } = {}) {
     const check = () => {
       if (value().length < 6) return;
       if (SERVER) {
-        if (checking) return; checking = true; boxes.forEach((b) => { b.disabled = true; });
+        if (checking || sending) return; checking = true; resend.disabled=change.disabled=true; boxes.forEach((b) => { b.disabled = true; });
         api('POST', '/login/verify', { email, code: value() })
-          .then((me) => { boxes.forEach((b) => b.classList.add('ok')); setTimeout(() => done(email, fromServer(me)), 380); })
+          .then((me) => {
+            if(!card.isConnected) return refreshAccount();
+            saveAccount(fromServer(me));
+            boxes.forEach((b) => b.classList.add('ok'));
+            setTimeout(() => { if(card.isConnected)done(email); },380);
+          })
           .catch((e) => {
-            checking = false;
-            if (e.data.expired) { wrong(e.message); boxes.forEach((b) => { b.disabled = true; }); clearInterval(timer); resend.disabled = false; resend.textContent = 'Отправить новый код'; }
+            checking = change.disabled = false;
+            tick();
+            if (e.data.expired) { wrong(e.message); boxes.forEach((b) => { b.disabled = true; }); tick(); }
             else wrong(e.message);
           });
         return;
@@ -218,35 +250,62 @@ export function openLogin({ reason = '', then = null } = {}) {
         else if (e.key === 'ArrowLeft' && i > 0) boxes[i - 1].focus();
         else if (e.key === 'ArrowRight' && i < 5) boxes[i + 1].focus();
       });
-      b.addEventListener('paste', (e) => { e.preventDefault(); fill(e.clipboardData.getData('text'), i); });
+      b.addEventListener('paste', (e) => { e.preventDefault(); const text=e.clipboardData.getData('text'); fill(text, text.replace(/\D/g,'').length===6 ? 0 : i); });
       b.addEventListener('focus', () => b.select());
     });
-    let left = waitSec;
-    const resend = el('button', { class: 'am-link', disabled: true, onclick: () => {
-      if (!SERVER) { askCode(email); return; }
-      resend.disabled = true;
-      api('POST', '/login/start', { email }).then(() => askCode(email)).catch((e) => { if (e.status === 429 && e.data.wait) askCode(email, e.data.wait); else { err.textContent = e.message; resend.disabled = false; } });
-    } });
-    const tick = () => { if (!resend.isConnected) return clearInterval(timer); left--; resend.textContent = left > 0 ? `Отправить ещё раз через 0:${String(left).padStart(2, '0')}` : 'Отправить код ещё раз'; resend.disabled = left > 0; if (left <= 0) clearInterval(timer); };
-    const timer = setInterval(tick, 1000); resend.textContent = `Отправить ещё раз через 0:${String(left).padStart(2, '0')}`;
+    const until=Date.now()+waitSec*1000;
+    const change=el('button',{class:'am-link',onclick:()=>askEmail(email)},'Изменить почту');
+    let sending=false;
+    const resend=el('button',{class:'am-link',disabled:true,onclick:async()=>{
+      if(sending || checking)return;
+      if(!SERVER)return askCode(email);
+      sending=true;
+      change.disabled=resend.disabled=true;
+      boxes.forEach(b=>b.disabled=true);
+      resend.textContent='Отправляем…';
+      try{
+        const r=await api('POST','/login/start',{email});
+        if(resend.isConnected)askCode(email,r.wait,r.uncertain?'unknown':'');
+      }catch(e){
+        if(!resend.isConnected)return;
+        if(lostReply(e))return askCode(email,60,'unknown');
+        if(e.status===429 && e.data.wait)return askCode(email,e.data.wait,'previous');
+        err.textContent=e.message;sending=change.disabled=resend.disabled=false;
+        resend.textContent='Отправить ещё раз';
+        boxes.forEach(b=>b.disabled=false);
+      }
+    }});
+    const tick=()=>{
+      if(!resend.isConnected)return clearInterval(timer);
+      const left=Math.max(0,Math.ceil((until-Date.now())/1000));
+      resend.textContent=left?'Повторить через '+Math.floor(left/60)+':'+String(left%60).padStart(2,'0'):'Отправить ещё раз';
+      resend.disabled=checking||sending||left>0;
+      if(!left)clearInterval(timer);
+    };
+    const timer=setInterval(tick,500);
+    const hint=/@(gmail|googlemail)\.com$/i.test(email)
+      ? 'Если письмо в «Спаме», откройте его и нажмите «Не спам».'
+      : 'Проверьте также папку «Спам».';
+    const note=state==='unknown'?'Не получили подтверждение отправки. Если код пришёл, введите его.':
+      state==='previous'?'Код уже запрошен. '+hint:
+      'Код действует 10 минут. '+hint;
     shell(
-      el('div', { class: 'am-ico-circle' }, ic('mail')),
-      el('h2', { class: 'am-h' }, 'Введите код'),
-      el('p', { class: 'am-sub' }, 'Отправили его на ', el('b', {}, email)),
-      SERVER ? el('p', { class: 'am-fine' }, 'Если письма нет пару минут, загляните в папку «Спам».') : null,
-      testNote(['Тестовый режим. Письмо не приходит, ваш код ', el('b', { class: 'am-code' }, code.slice(0, 3) + ' ' + code.slice(3))]),
-      el('div', { class: 'am-digits' }, boxes), err,
-      el('div', { class: 'am-row-links' }, el('button', { class: 'am-link', onclick: () => askEmail(email) }, 'Изменить почту'), resend));
-    setTimeout(() => boxes[0].focus(), 60);
+      el('div',{class:'am-ico-circle'},ic('mail')),
+      el('h2',{class:'am-h'},'Введите код'),
+      el('p',{class:'am-sub'},el('b',{},email)),
+      SERVER?el('p',{class:'am-fine',role:'status'},note):null,
+      testNote(['Тестовый режим. Письмо не приходит, ваш код ',el('b',{class:'am-code'},code.slice(0,3)+' '+code.slice(3))]),
+      el('div',{class:'am-digits'},boxes),err,el('div',{class:'am-row-links'},change,resend));
+    tick();setTimeout(()=>boxes[0].focus(),60);
   };
 
-  const done = (email, fromSrv) => {
+  const done = (email) => {
     const prev = LS.get('account', null);
-    saveAccount(SERVER ? fromSrv : prev && prev.email === email ? prev : { email, since: Date.now() });
+    if(!SERVER)saveAccount(prev && prev.email === email ? prev : { email, since: Date.now() });
     shell(
       el('div', { class: 'am-ok-anim', html: '<svg viewBox="0 0 52 52"><circle cx="26" cy="26" r="24"/><path d="M15 27l7 7 15-15"/></svg>' }),
       el('h2', { class: 'am-h' }, 'Вы вошли'),
-      el('p', { class: 'am-sub' }, 'Теперь ваши доски открываются на любом устройстве, где вы войдёте по этой почте.'),
+      el('p', { class: 'am-sub' }, 'Теперь ваши доски доступны на любом устройстве с этим аккаунтом.'),
       el('button', { class: 'am-btn primary', onclick: () => { s.close(); then?.(); } }, then ? 'Продолжить' : 'Готово'));
   };
   askEmail();
@@ -288,7 +347,7 @@ const periodMs = (period) => (period === 'month' ? 30 : 365) * DAY;
 // календарный месяц или год, как на сервере: 31 января + месяц = 28 (29) февраля
 function addPeriod(t, period) { const d = new Date(t), dd = d.getDate(); d.setDate(1); d.setMonth(d.getMonth() + (period === 'year' ? 12 : 1)); d.setDate(Math.min(dd, new Date(d.getFullYear(), d.getMonth() + 1, 0).getDate())); return d.getTime(); }
 const CFG = { autopay: true };
-if (SERVER) api('GET', '/config').then((c) => Object.assign(CFG, c)).catch(() => {});
+if (SERVER) api('GET','/config').then(c=>Object.assign(CFG,c)).catch(()=>{});
 const raiseAt = () => (PLAN.raise ? new Date(PLAN.raise.date + 'T00:00:00').getTime() : 0);
 const daysLeft = () => Math.max(0, Math.ceil((raiseAt() - Date.now()) / DAY));
 const daysWord = (n) => { const a = n % 10, b = n % 100; return a === 1 && b !== 11 ? 'день' : a >= 2 && a <= 4 && (b < 12 || b > 14) ? 'дня' : 'дней'; };

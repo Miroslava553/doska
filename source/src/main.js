@@ -5,7 +5,7 @@ import {
   decodePts, encodePts, strokeOptions, outlinePath, paintInk, localBox, worldBox, geomWorldBox, itemTransform, hitItem, distSeg,
   drawItem, drawBackground, setAsyncLoad, setShadePeek, fitShade, texImage, getImage, FONT, GRID, shapePolys, ERASABLE_SHAPES, rotOf, rotCenter, bakeShape, SCALE_BAKED,
   CUTTABLE, inCuts, scaleCuts, rotPt,
-  graphRows, graphPars, graphView, graphPick, graphPois, fmtCoord, GRAPH_COLORS, FILL_ALPHA,
+  graphRows, graphPars, graphView, graphPick, graphPois, fmtCoord, GRAPH_COLORS, FILL_ALPHA, MARKER_ALPHA,
 } from './render.js';
 import { SOLID_KINDS, prepared, reproject, moveVertex, viewOf, solidHandles, solidEdges, regularSolid } from './solid.js';
 import { insertInk } from './live-ink.js';
@@ -63,6 +63,8 @@ function normalizeCode(s) {
 }
 
 const COLORS = ['#1e1e1e', '#1971c2', '#e03131', '#2f9e44', '#f08c00', '#9c36b5', '#fab005', '#ffffff'];
+const MARKER_COLORS = ['#202332', '#087cff', '#ff264e', '#00c66c', '#ff7708', '#a337fc', '#ffda00', '#ffffff'];
+const paletteFor = tool => tool === 'hl' ? MARKER_COLORS : COLORS;
 const COLOR_NAMES = ['Чёрный', 'Синий', 'Красный', 'Зелёный', 'Оранжевый', 'Фиолетовый', 'Жёлтый', 'Белый'];
 // Толщина: ползунок + готовые значения
 const SIZE_CFG = {
@@ -113,11 +115,12 @@ for (const [k, f] of Object.entries(FIGS)) TOOLS.push({ id: 'fig:' + k, name: f.
 // ============ настройки пользователя ============
 const prefs = Object.assign({
   name: '', color: COLORS[Math.floor(Math.random() * 6) + 1],
-  penColor: '#1e1e1e', hlColor: '#fab005', size: {},
+  penColor: '#1e1e1e', hlColor: MARKER_COLORS[6], size: {},
   gamma: 1, thin: 0.45, steady: 0.6, wheel: 'scroll', eraserPrecise: false, lasso: false,
   recentColors: ['#1e1e1e', '#1971c2', '#e03131', '#2f9e44'],
 }, LS.get('prefs', {}));
 if (prefs.wheel === 'auto') prefs.wheel = 'scroll';
+if (COLORS.includes(prefs.hlColor)) prefs.hlColor = MARKER_COLORS[COLORS.indexOf(prefs.hlColor)];
 prefs.panelScale = clamp(Number(prefs.panelScale) || 100, 75, 175);
 document.documentElement.style.setProperty('--panel-scale', prefs.panelScale / 100);
 for (const k of Object.keys(SIZE_CFG)) {
@@ -1497,7 +1500,7 @@ function startBoard(room) {
     // чужие живые штрихи
     for (const l of remoteLive.values()) {
       if (l.page !== S.page) continue;
-      octx.fillStyle = l.color; octx.globalAlpha = l.kind === 'hl' ? 0.38 : 1;
+      octx.fillStyle = l.color; octx.globalAlpha = l.kind === 'hl' ? MARKER_ALPHA : 1;
       for (const run of l.runs) paintInk(octx, l, run.points, true);
     }
     octx.globalAlpha = 1;
@@ -2395,7 +2398,7 @@ function startBoard(room) {
       if (f) liveSend(g, [f]);
     };
     g.drawOver = (c) => {
-      c.fillStyle = g.color; c.globalAlpha = kind === 'hl' ? 0.38 : 1;
+      c.fillStyle = g.color; c.globalAlpha = kind === 'hl' ? MARKER_ALPHA : 1;
       // пунктир: те же координаты, что попадут в сохранённую линию (шаг 0,1) — штрихи не сдвигаются при отпускании
       const lv = sb.live(kind !== 'dash');
       paintInk(c, g, kind === 'dash' ? lv.map((q) => [Math.round(q[0] * 10) / 10, Math.round(q[1] * 10) / 10, q[2]]) : lv, true);
@@ -4648,7 +4651,7 @@ function startBoard(room) {
     // цвет — сразу здесь, чтобы не тянуться к панели (у ластика цвета нет)
     let cols = null;
     if (tool !== 'eraser') {
-      cols = el('div', { class: 'sz-colors' }, COLORS.map((c, i) => el('button', { class: 'cbtn', 'data-c': c, title: COLOR_NAMES[i], style: `--c:${c}`,
+      cols = el('div', { class: 'sz-colors' }, paletteFor(tool).map((c, i) => el('button', { class: 'cbtn', 'data-c': c, title: COLOR_NAMES[i], style: `--c:${c}`,
         onclick: () => { pick(); setColor(c); groupPop = gp; paintAll(); } })));
       content.push(cols);
     }
@@ -4749,7 +4752,7 @@ function startBoard(room) {
       if (k === '1') { fitContent(); return; }
       return;
     }
-    if (/^[1-8]$/.test(k)) { setColor(COLORS[+k - 1]); return; }
+    if (/^[1-8]$/.test(k)) { setColor(paletteFor(S.tool)[+k - 1]); return; }
     if (k === '[') { sizeStep(-1); return; }
     if (k === ']') { sizeStep(1); return; }
     if (k === 'x') { /* резерв */ return; }
@@ -5119,7 +5122,7 @@ function startBoard(room) {
   // ---------- интерфейс ----------
   const icon = (name) => { const s = el('span', { class: 'ic', html: ICONS[name] || '' }); return s; };
   const popovers = new Set();
-  function closePopovers() { for (const p of popovers) p.remove(); popovers.clear(); if (S.justDrawn) invalidate(false); }
+  function closePopovers() { stopAim(); groupPop = null; for (const p of popovers) p.remove(); popovers.clear(); if (S.justDrawn) invalidate(false); }
   function popoverAt(x, y, content, anchorRow = null) {
     closePopovers();
     const p = el('div', { class: 'panel pop' }, content);
@@ -5236,7 +5239,8 @@ function startBoard(room) {
   }
   const iconHtml = (id) => (id.startsWith('fig:') ? figIcon(id.slice(4)) : ICONS[toolIcon(id)] || '');
   const HOVER_MS = 120; // сколько держать курсор на кнопке, чтобы раскрылся список
-  let hoverTimer = 0, groupPop = null;
+  let hoverTimer = 0;
+  var groupPop = null; // closePopovers может вызываться при инициализации
   function cancelGroupClose() {}
   const popOpen = (gname) => !!(groupPop && groupPop.gname === gname && document.body.contains(groupPop.el));
   // Выпадающее окно у кнопки: курсор ушёл с кнопки и с окна — окно сразу исчезает.
@@ -5266,16 +5270,26 @@ function startBoard(room) {
   // от точки ухода к ближнему краю окна (так делают меню в macOS). Свернул в сторону или замер — окно закрывается.
   var aim = null; // var: closeGroupPop может вызваться раньше этой строки
   function stopAim() { if (!aim) return; document.removeEventListener('pointermove', aim.mv, true); clearTimeout(aim.t); aim = null; }
-  function scheduleGroupClose(e) {
+  const insideGroup = (gp, target) => target?.nodeType === 1 &&
+    (gp.el.contains(target) || gp.bridge.contains(target) || target.closest(`[data-grp="${gp.gname}"]`));
+  // После отрыва пера браузер может потерять цель или сменить её без pointerleave
+  // (захват ползунком, перерисовка кнопок). Проверяем и первое движение над доской.
+  function trackPenMenu(e) {
+    const gp = groupPop;
+    if (!gp || e.pointerType !== 'pen' || e.buttons) return;
+    const to = e.type === 'pointerup' ? document.elementFromPoint(e.clientX, e.clientY) : e.target;
+    if (insideGroup(gp, to)) { stopAim(); return; }
+    if (!aim && to) scheduleGroupClose(e, to);
+  }
+  document.addEventListener('pointermove', trackPenMenu, true);
+  document.addEventListener('pointerup', trackPenMenu, true);
+  function scheduleGroupClose(e, to = e?.relatedTarget) {
     const gp = groupPop; if (!gp) return;
-    // A pen may leave hover range between the button and the open list.
-    // Tapping outside still dismisses it through the popover handler.
-    if (e?.pointerType === 'pen' || e?.pointerType === 'touch') return;
-    const to = e && e.relatedTarget;
-    if (to && to.nodeType === 1 && (gp.el.contains(to) || gp.bridge.contains(to) || to.closest(`[data-grp="${gp.gname}"]`))) return;
+    if (e?.pointerType === 'touch' || (e?.pointerType === 'pen' && (e.buttons || !to))) return;
+    if (insideGroup(gp, to)) { stopAim(); return; }
     stopAim();
     const x0 = e && e.clientX, y0 = e && e.clientY;
-    if (!e || e.pointerType !== 'mouse' || !Number.isFinite(x0) || !gp.el.isConnected) { closeGroupPop(); return; }
+    if (!e || !Number.isFinite(x0) || !gp.el.isConnected) { closeGroupPop(); return; }
     const r = gp.el.getBoundingClientRect(), M = 28;
     // ближний к курсору край окна, расширенный на M с обеих сторон
     let c1, c2;
@@ -5298,7 +5312,7 @@ function startBoard(room) {
       mv: (ev) => {
         if (groupPop !== gp) { stopAim(); return; }
         const t = ev.target;
-        if (t && t.nodeType === 1 && (gp.el.contains(t) || gp.bridge.contains(t) || t.closest?.(`[data-grp="${gp.gname}"]`))) { stopAim(); return; } // долетел до окна или вернулся на кнопку
+        if (insideGroup(gp, t)) { stopAim(); return; } // долетел до окна или вернулся на кнопку
         if (inTri(ev.clientX, ev.clientY)) { clearTimeout(aim.t); aim.t = setTimeout(giveUp, 350); return; }
         stopAim(); closeGroupPop();
       },
@@ -5390,7 +5404,7 @@ function startBoard(room) {
     }
     toolbar.append(el('div', { class: 'sep' }));
     const cur = currentColor();
-    const colorBtns = () => COLORS.map((c, i) => el('button', { class: 'cbtn' + (c === cur ? ' on' : ''), title: `${COLOR_NAMES[i]} — ${i + 1}`, 'aria-label': COLOR_NAMES[i], 'aria-pressed': String(c === cur), style: `--c:${c};--tick:${i >= 6 ? '#263243' : 'white'}`, onclick: () => { if (popOpen('colors')) closeGroupPop(); setColor(c); } }));
+    const colorBtns = () => paletteFor(S.tool).map((c, i) => el('button', { class: 'cbtn' + (c === cur ? ' on' : ''), title: `${COLOR_NAMES[i]} — ${i + 1}`, 'aria-label': COLOR_NAMES[i], 'aria-pressed': String(c === cur), style: `--c:${c};--tick:${i >= 6 ? '#263243' : 'white'}`, onclick: () => { if (popOpen('colors')) closeGroupPop(); setColor(c); } }));
     const vert = ['left', 'right'].includes(prefs.barPos);
     if (!vert) toolbar.append(el('div', { class: 'colors' }, colorBtns()));
     if (prefs.barPos !== 'bottom') {

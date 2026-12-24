@@ -370,6 +370,31 @@
 .shb.x:hover { background: #fff5f5; color: #c92a2a; }
 /* вход: форма почты */
 .am-form { width: 100%; display: flex; flex-direction: column; align-items: stretch; }
+.am-back:has(.am-login) { grid-template-columns: minmax(0,1fr); align-items: safe center; }
+.am-login { padding-inline: clamp(16px,5vw,28px); min-width: 0; overflow-wrap: anywhere; }
+.am-login .am-sub, .am-login .am-fine, .am-login .am-fix { max-width: 100%; }
+.am-login .am-fine { color: #626c7a; }
+.am-login .am-sub + .am-fine { margin: -6px 0 16px; }
+.am-login .am-fine a { color: #314fc7; text-decoration: none; }
+.am-login button:focus-visible { outline: 3px solid #879eff; outline-offset: 2px; }
+.am-login .am-btn.loading { background: #405ac5; }
+.am-login .am-digits { width: 100%; display: grid; grid-template-columns: repeat(6,minmax(0,1fr)); gap: clamp(5px,1.8vw,9px); }
+.am-login .am-digit { min-width: 0; width: 100%; }
+.am-login .am-row-links { gap: 6px; flex-wrap: wrap; }
+.am-login .am-link { min-height: 40px; color: #314fc7; }
+.am-login .am-link:disabled { color: #636d7f; }
+.acc-menu { max-width: calc(100vw - 16px); max-height: calc(100dvh - 84px); overflow-y: auto; }
+@media(max-width: 385px) {
+  .am-login .am-row-links { flex-direction: column; gap: 0; }
+  .am-login .am-link { width: 100%; }
+}
+@media(max-height: 500px) {
+  .am-login { padding-block: 14px; }
+  .am-login .am-ico-circle, .am-login .am-mark { display: none; }
+  .am-login .am-sub { margin-bottom: 10px; }
+  .am-login .am-fine { margin-top: 6px; }
+  .am-login .am-h { margin-top: 4px; max-width: calc(100% - 60px); }
+}
 .am-fix { align-self: flex-start; border: 0; background: none; padding: 6px 2px 0; color: var(--accent); font-size: 13px; text-align: left; }
 .am-fix:hover { text-decoration: underline; }
 .am-btn.danger-t { color: #c92a2a; }
